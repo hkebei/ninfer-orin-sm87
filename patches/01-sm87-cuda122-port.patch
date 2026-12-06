@@ -1,0 +1,471 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ea2f5092..b5d3d7f3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -8,6 +8,10 @@ cmake_minimum_required(VERSION 3.28)
+ # sm_75 (TITAN RTX, RTX 20 series) runs the same mma.sync path through the Turing tier below. Set
+ # and validate the architectures before CUDA compiler detection so CMake never injects a generic
+ # host-toolchain default or accepts an unsupported target.
++#
++# sm_87 (Jetson AGX Orin, 16 SMs, unified LPDDR5) builds the same Ampere path as sm_86 and is
++# accepted alone: its qualified toolchain is CUDA 12.2 against a CUDA 12.1 Tegra driver, which has
++# no newer runtime to share a build with the other targets.
+ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+   set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING "CUDA architectures to build")
+ endif()
+@@ -29,12 +33,15 @@ if(_ninfer_architecture_count EQUAL 0 OR NOT _ninfer_architecture_count EQUAL _n
+     "'${CMAKE_CUDA_ARCHITECTURES}'")
+ endif()
+ foreach(_ninfer_architecture IN LISTS _ninfer_architectures)
+-  if(NOT _ninfer_architecture MATCHES "^(70|75|80|86|89|120a)$")
++  if(NOT _ninfer_architecture MATCHES "^(70|75|80|86|87|89|120a)$")
+     message(FATAL_ERROR
+-      "NInfer supports CMAKE_CUDA_ARCHITECTURES of 70, 75, 80, 86, 89 and 120a, alone or as a list; "
+-      "got '${CMAKE_CUDA_ARCHITECTURES}'")
++      "NInfer supports CMAKE_CUDA_ARCHITECTURES of 70, 75, 80, 86, 89 and 120a, alone or as a list, "
++      "and 87 alone; got '${CMAKE_CUDA_ARCHITECTURES}'")
+   endif()
+ endforeach()
++if("87" IN_LIST _ninfer_architectures AND NOT _ninfer_architecture_count EQUAL 1)
++  message(FATAL_ERROR "87 (Jetson Orin) builds alone; got '${CMAKE_CUDA_ARCHITECTURES}'")
++endif()
+ set(NINFER_ARCH_VOLTA OFF)
+ set(NINFER_ARCH_TURING OFF)
+ set(NINFER_ARCH_AMPERE OFF)
+@@ -46,7 +53,7 @@ if("75" IN_LIST _ninfer_architectures)
+   set(NINFER_ARCH_TURING ON)
+ endif()
+ if("80" IN_LIST _ninfer_architectures OR "86" IN_LIST _ninfer_architectures OR
+-   "89" IN_LIST _ninfer_architectures)
++   "87" IN_LIST _ninfer_architectures OR "89" IN_LIST _ninfer_architectures)
+   set(NINFER_ARCH_AMPERE ON)
+ endif()
+ if("120a" IN_LIST _ninfer_architectures)
+@@ -164,6 +171,8 @@ endif()
+ # card that already has the sm_120a code, and older PTX only on cards that newer PTX serves too, so
+ # leaving it out costs no card and spares nvcc its embedding. NINFER_ARCHITECTURES keeps the listed
+ # names for the build's own records; CMAKE_CUDA_ARCHITECTURES from here on is the generated set.
++# 87 is not a PTX candidate: an 87 build carries sm_87 machine code only, because the CUDA 12.1
++# Orin driver cannot JIT the PTX ISA 8.2 that a CUDA 12.2 toolkit emits.
+ set(NINFER_ARCHITECTURES ${_ninfer_architectures})
+ set(_ninfer_ptx_architecture "")
+ foreach(_ninfer_architecture IN ITEMS 89 86 80 75 70)
+@@ -342,10 +351,18 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
+   set(CMAKE_JOB_POOL_LINK ninfer_link)
+ endif()
+ 
+-if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
++# The 87 build is qualified from CUDA 12.2 (the newest toolkit a Jetson Orin on a CUDA 12.1 driver
++# can carry): cuda_fp4.h (12.8) and __maxnreg__ (12.4) have fallbacks there
++# (src/core/cuda_fp4_compat.h, src/core/cuda_maxnreg.h). Every other build keeps CUDA 12.8.
++if(NINFER_ARCHITECTURES STREQUAL "87")
++  set(_ninfer_cuda_floor 12.2)
++else()
++  set(_ninfer_cuda_floor 12.8)
++endif()
++if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS _ninfer_cuda_floor)
+   message(FATAL_ERROR
+-    "NInfer requires CUDA 12.8 or newer; found CUDA compiler "
+-    "${CMAKE_CUDA_COMPILER_VERSION}")
++    "NInfer requires CUDA ${_ninfer_cuda_floor} or newer for CMAKE_CUDA_ARCHITECTURES "
++    "'${NINFER_ARCHITECTURES}'; found CUDA compiler ${CMAKE_CUDA_COMPILER_VERSION}")
+ endif()
+ 
+ # Tests also exercise product input, logging and protocol adapters.
+diff --git a/src/core/cuda_fp4_compat.h b/src/core/cuda_fp4_compat.h
+new file mode 100644
+index 00000000..07d985bf
+--- /dev/null
++++ b/src/core/cuda_fp4_compat.h
+@@ -0,0 +1,88 @@
++#pragma once
++
++// <cuda_fp4.h> arrived with CUDA 12.8. Toolkits that have it use it unchanged. Older ones (the
++// CUDA 12.2 build for Jetson Orin, sm_87) get the subset of its E2M1 API this tree uses, decoded
++// and encoded exactly in software: no instruction is involved, since sm_8x has no FP4 conversion
++// and the vendor header's own pre-sm_100 path is software too.
++//
++// E2M1 codes 0..7 are the magnitudes 0, 0.5, 1, 1.5, 2, 3, 4 and 6; bit 3 is the sign. The pair
++// type keeps .x in the low nibble and .y in the high one, as the vendor type does. Encoding rounds
++// to nearest with ties to the even code and saturates to +-6 (NaN encodes as +6).
++
++#if __has_include(<cuda_fp4.h>)
++#    include <cuda_fp4.h>
++#else
++#    include <cuda_fp16.h>
++#    include <cuda_runtime_api.h>
++
++#    include <cstring>
++
++typedef unsigned char __nv_fp4x2_storage_t;
++
++enum __nv_fp4_interpretation_t { __NV_E2M1 };
++
++namespace ninfer::cuda_compat {
++
++__host__ __device__ __forceinline__ unsigned e2m1_encode(float value) {
++    if (value != value) { return 7; }
++    unsigned word;
++    memcpy(&word, &value, sizeof(word));
++    const unsigned sign = (word >> 28) & 8u;
++    const float a       = fabsf(value);
++    unsigned code;
++    if (a <= 0.25f) {
++        code = 0;
++    } else if (a < 0.75f) {
++        code = 1;
++    } else if (a <= 1.25f) {
++        code = 2;
++    } else if (a < 1.75f) {
++        code = 3;
++    } else if (a <= 2.5f) {
++        code = 4;
++    } else if (a < 3.5f) {
++        code = 5;
++    } else if (a <= 5.0f) {
++        code = 6;
++    } else {
++        code = 7; // above 5 and infinity
++    }
++    return code | sign;
++}
++
++__host__ __device__ __forceinline__ float e2m1_decode(unsigned code) {
++    const unsigned magnitude = code & 7u;
++    const unsigned bits      = magnitude < 2u ? magnitude * 0x3f000000u
++                                              : ((126u + (magnitude >> 1)) << 23) |
++                                               ((magnitude & 1u) << 22);
++    const unsigned word = bits | ((code & 8u) << 28);
++    float result;
++    memcpy(&result, &word, sizeof(result));
++    return result;
++}
++
++} // namespace ninfer::cuda_compat
++
++__host__ __device__ __forceinline__ __nv_fp4x2_storage_t
++__nv_cvt_float2_to_fp4x2(float2 x, __nv_fp4_interpretation_t, cudaRoundMode) {
++    return static_cast<__nv_fp4x2_storage_t>(ninfer::cuda_compat::e2m1_encode(x.x) |
++                                             (ninfer::cuda_compat::e2m1_encode(x.y) << 4));
++}
++
++struct __nv_fp4x2_e2m1 {
++    __nv_fp4x2_storage_t __x;
++
++    __nv_fp4x2_e2m1() = default;
++    __host__ __device__ explicit __nv_fp4x2_e2m1(float2 f)
++        : __x(__nv_cvt_float2_to_fp4x2(f, __NV_E2M1, cudaRoundNearest)) {}
++
++    __host__ __device__ explicit operator float2() const {
++        return make_float2(ninfer::cuda_compat::e2m1_decode(__x),
++                           ninfer::cuda_compat::e2m1_decode(static_cast<unsigned>(__x) >> 4));
++    }
++    __host__ __device__ explicit operator __half2() const {
++        const float2 f = static_cast<float2>(*this);
++        return __halves2half2(__float2half_rn(f.x), __float2half_rn(f.y));
++    }
++};
++#endif
+diff --git a/src/core/cuda_maxnreg.h b/src/core/cuda_maxnreg.h
+new file mode 100644
+index 00000000..1f1a373d
+--- /dev/null
++++ b/src/core/cuda_maxnreg.h
+@@ -0,0 +1,12 @@
++#pragma once
++
++// __maxnreg__ is a CUDA 12.4 kernel qualifier. Toolkits before it (the CUDA 12.2 build for Jetson
++// Orin, sm_87) bound the kernel's registers through its launch bounds instead: one block of
++// `threads` per SM leaves 65,536 / threads registers a thread (128 for the 512-thread prompt
++// kernels), which keeps the one resident block the register cap gives on every target.
++#if defined(__CUDACC_VER_MAJOR__) &&                                                               \
++    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 4))
++#    define NINFER_MAXNREG(registers, threads) __maxnreg__(registers)
++#else
++#    define NINFER_MAXNREG(registers, threads) __launch_bounds__(threads, 1)
++#endif
+diff --git a/src/core/graph_branch.h b/src/core/graph_branch.h
+index bfd3250b..44ac8da3 100644
+--- a/src/core/graph_branch.h
++++ b/src/core/graph_branch.h
+@@ -12,10 +12,13 @@
+ namespace ninfer {
+ 
+ // The nodes a capturing stream's next node depends on, with their edge data (CUDA 13; empty: the
+-// default edges, as CUDA 12 always has).
++// default edges, as CUDA 12 always has). cudaGraphEdgeData arrived with CUDA 12.3, so a CUDA 12.2
++// build (Jetson Orin) has no edge list; only the CUDA 13 calls read it.
+ struct CaptureDependencies {
+     std::vector<cudaGraphNode_t> nodes;
++#if CUDART_VERSION >= 13000
+     std::vector<cudaGraphEdgeData> edges;
++#endif
+ };
+ 
+ // Whether `stream` is capturing a graph now (cudaStreamCaptureStatusActive).
+diff --git a/src/models/qwen3_5/program/planning/startup.cpp b/src/models/qwen3_5/program/planning/startup.cpp
+index a66da8c7..7652b535 100644
+--- a/src/models/qwen3_5/program/planning/startup.cpp
++++ b/src/models/qwen3_5/program/planning/startup.cpp
+@@ -1696,7 +1696,8 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
+     // 12.0 is admitted alongside the qualified capabilities: consumer Blackwell runs the same
+     // warp-level mma.sync schedules this family is written against, with the same 100 KiB of shared
+     // memory per SM. The occupancy and split-k choices are still the sm_86 ones, so the card is
+-    // supported here in the sense of running correctly, not of being tuned for. 7.0 (Tesla V100)
++    // supported here in the sense of running correctly, not of being tuned for; so is 8.7 (Jetson
++    // Orin, the sm_87 build), whose SMs take the sm_86 kernels unchanged. 7.0 (Tesla V100)
+     // runs Volta's code, whose kernels emulate the Ampere warp primitives. 7.5 needs Turing's code
+     // (a build with 75 among its architectures), whose kernels avoid the sm_80 instructions and fit
+     // its 64 KiB of shared memory.
+@@ -1704,14 +1705,14 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
+     for (std::size_t rank = 0; rank < device.size(); ++rank) {
+         const RankContext& context = device.rank(rank);
+         const int capability       = context.compute_capability();
+-        if (capability == 70 || capability == 80 || capability == 86 || capability == 89 ||
+-            capability == 120 ||
++        if (capability == 70 || capability == 80 || capability == 86 || capability == 87 ||
++            capability == 89 || capability == 120 ||
+             (capability == 75 && ops::device_tier(context.device) == ops::DeviceTier::Turing)) {
+             continue;
+         }
+         std::string message =
+-            "Qwen3.5 family runtime requires compute capability 7.0, 7.5, 8.0, 8.6, 8.9 or 12.0 "
+-            "(7.5 needs a build with 75 among CMAKE_CUDA_ARCHITECTURES)";
++            "Qwen3.5 family runtime requires compute capability 7.0, 7.5, 8.0, 8.6, 8.7, 8.9 or "
++            "12.0 (7.5 needs a build with 75 among CMAKE_CUDA_ARCHITECTURES)";
+         if (device.model_parallel()) {
+             message += "; CUDA device " + std::to_string(context.device) + " has " +
+                        std::to_string(capability / 10) + "." + std::to_string(capability % 10);
+diff --git a/src/ops/linear/nvfp4/nvfp4_codec.cuh b/src/ops/linear/nvfp4/nvfp4_codec.cuh
+index b24f0b58..b31cf5f8 100644
+--- a/src/ops/linear/nvfp4/nvfp4_codec.cuh
++++ b/src/ops/linear/nvfp4/nvfp4_codec.cuh
+@@ -5,7 +5,7 @@
+ #include "ops/linear/nvfp4/nvfp4_e4m3_scale.h"
+ 
+ #include <cuda_bf16.h>
+-#include <cuda_fp4.h>
++#include "core/cuda_fp4_compat.h"
+ #include <cuda_fp8.h>
+ 
+ #include <cstdint>
+diff --git a/src/ops/linear/nvfp4/nvfp4_codec_unified.cuh b/src/ops/linear/nvfp4/nvfp4_codec_unified.cuh
+index e5e33451..a036e768 100644
+--- a/src/ops/linear/nvfp4/nvfp4_codec_unified.cuh
++++ b/src/ops/linear/nvfp4/nvfp4_codec_unified.cuh
+@@ -6,7 +6,7 @@
+ #include "ops/linear/nvfp4/nvfp4_e4m3_scale.h"
+ 
+ #include <cuda_bf16.h>
+-#include <cuda_fp4.h>
++#include "core/cuda_fp4_compat.h"
+ #include <cuda_fp8.h>
+ 
+ #include <cstdint>
+diff --git a/src/ops/linear/sm70/sm70_dequantize.cu b/src/ops/linear/sm70/sm70_dequantize.cu
+index 0bb020fd..cbe604ac 100644
+--- a/src/ops/linear/sm70/sm70_dequantize.cu
++++ b/src/ops/linear/sm70/sm70_dequantize.cu
+@@ -4,7 +4,7 @@
+ #include "core/qtype.h"
+ 
+ #include <cuda_bf16.h>
+-#include <cuda_fp4.h>
++#include "core/cuda_fp4_compat.h"
+ #include <cuda_fp8.h>
+ 
+ #include <stdexcept>
+diff --git a/src/ops/linear/sm70/sm70_small.cuh b/src/ops/linear/sm70/sm70_small.cuh
+index 3d50822e..5b6f8a3f 100644
+--- a/src/ops/linear/sm70/sm70_small.cuh
++++ b/src/ops/linear/sm70/sm70_small.cuh
+@@ -27,7 +27,7 @@
+ 
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+-#include <cuda_fp4.h>
++#include "core/cuda_fp4_compat.h"
+ #include <cuda_fp8.h>
+ 
+ #include <cstdint>
+diff --git a/src/ops/softmax_attention/dense/causal_cache/fp8/prompt.cuh b/src/ops/softmax_attention/dense/causal_cache/fp8/prompt.cuh
+index 46bd2ddf..7ee06681 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/fp8/prompt.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/fp8/prompt.cuh
+@@ -11,6 +11,7 @@
+ // separately before it runs), so there is no quantize-on-write path to preserve here, unlike the
+ // small_t (decode) kernel.
+ 
++#include "core/cuda_maxnreg.h"
+ #include "ops/common/device_limits.h"
+ #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
+ #include "ops/kv_cache/hadamard_d256.cuh"
+@@ -68,7 +69,7 @@ struct CausalPromptFp8Shape {
+ };
+ 
+ template <typename Geometry, typename Metadata, bool TuringShapes>
+-__global__ __maxnreg__(120) void causal_attention_prompt_fp8_kernel(
++__global__ NINFER_MAXNREG(120, kCausalPromptFp8Threads) void causal_attention_prompt_fp8_kernel(
+     const __nv_bfloat16* __restrict__ q, const std::uint8_t* __restrict__ cache_k,
+     const std::uint8_t* __restrict__ cache_v, const __half* __restrict__ cache_k_scale,
+     const __half* __restrict__ cache_v_scale, Metadata metadata,
+diff --git a/src/ops/softmax_attention/dense/causal_cache/int8/prompt.cuh b/src/ops/softmax_attention/dense/causal_cache/int8/prompt.cuh
+index 577bd2f0..cc9c5c8c 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/int8/prompt.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/int8/prompt.cuh
+@@ -10,6 +10,7 @@
+ #include <cuda_fp16.h>
+ #include <math_constants.h>
+ 
++#include "core/cuda_maxnreg.h"
+ #include "ops/common/device_tier.h"
+ #include "ops/kv_cache/int8_g64_codec.cuh"
+ #include "ops/softmax_attention/dense/causal_cache/prompt_shape.h"
+@@ -152,7 +153,7 @@ static_assert(kCausalPromptI8SmemBytes == detail::kCausalPromptI8StandardSmemByt
+ // past the row mapping -- quantization, both MMAs, the online softmax -- is unchanged.
+ template <typename Geometry, typename Metadata, bool PackedValues = false,
+           KvKeyCoding Keys = KvKeyCoding::Int8, bool PvF16 = false, bool PackGqa = false>
+-__global__ __maxnreg__(NINFER_PROMPT_I8_MAXNREG) void causal_attention_prompt_i8_kernel(
++__global__ NINFER_MAXNREG(NINFER_PROMPT_I8_MAXNREG, kCausalPromptI8Threads) void causal_attention_prompt_i8_kernel(
+     const __nv_bfloat16* __restrict__ q, const std::int8_t* __restrict__ cache_k,
+     const std::int8_t* __restrict__ cache_v, const __half* __restrict__ cache_k_scale,
+     const __half* __restrict__ cache_v_scale, Metadata metadata,
+@@ -325,7 +326,9 @@ __global__ __maxnreg__(NINFER_PROMPT_I8_MAXNREG) void causal_attention_prompt_i8
+             }
+         }
+         if constexpr (PackedKeys) {
+-            static_assert(PackedValues, "packed keys pair with packed values");
++            // Stated so that it holds in the discarded branch too: nvcc 12.2 evaluates it inside
++            // this templated lambda even where PackedKeys is false.
++            static_assert(!PackedKeys || PackedValues, "packed keys pair with packed values");
+ #pragma unroll
+             for (int i = 0; i < KChunksPerThread; ++i) {
+                 const int chunk = tid + i * kCausalPromptI8Threads;
+diff --git a/src/ops/softmax_attention/dense/causal_cache/int8/small_t_pipelined_launch.cuh b/src/ops/softmax_attention/dense/causal_cache/int8/small_t_pipelined_launch.cuh
+index c64c97d9..bbcd9a63 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/int8/small_t_pipelined_launch.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/int8/small_t_pipelined_launch.cuh
+@@ -23,8 +23,8 @@ template <typename Geometry, int TokenTile, typename CacheInput>
+ void launch_small_t_i8_pipelined(const SmallTI8Launch& launch, CacheInput input) {
+     if (launch.load_module_only) {
+         cudaKernel_t kernel = nullptr;
+-        CUDA_CHECK(cudaGetKernel(
+-            &kernel, small_t_i8_pipelined_module_anchor<Geometry, TokenTile, CacheInput>));
++        CUDA_CHECK(cudaGetKernel(&kernel, reinterpret_cast<const void*>(
++            &small_t_i8_pipelined_module_anchor<Geometry, TokenTile, CacheInput>)));
+         return;
+     }
+     const dim3 grid(launch.q_heads / Geometry::GroupSize, launch.splits, launch.batch_size);
+diff --git a/src/ops/softmax_attention/dense/causal_cache/int8/small_t_sm70_launch.cuh b/src/ops/softmax_attention/dense/causal_cache/int8/small_t_sm70_launch.cuh
+index 44dbc12f..0109d3dd 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/int8/small_t_sm70_launch.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/int8/small_t_sm70_launch.cuh
+@@ -24,8 +24,8 @@ template <typename Geometry, int TokenTile, typename CacheInput>
+ void launch_small_t_i8_sm70(const SmallTI8Launch& launch, CacheInput input) {
+     if (launch.load_module_only) {
+         cudaKernel_t kernel = nullptr;
+-        CUDA_CHECK(
+-            cudaGetKernel(&kernel, small_t_i8_sm70_module_anchor<Geometry, TokenTile, CacheInput>));
++        CUDA_CHECK(cudaGetKernel(&kernel, reinterpret_cast<const void*>(
++            &small_t_i8_sm70_module_anchor<Geometry, TokenTile, CacheInput>)));
+         return;
+     }
+     const dim3 grid(launch.q_heads / Geometry::GroupSize, launch.splits, launch.batch_size);
+diff --git a/src/ops/softmax_attention/dense/causal_cache/int8/small_t_tiled.cuh b/src/ops/softmax_attention/dense/causal_cache/int8/small_t_tiled.cuh
+index 0b3ba30f..744b4bef 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/int8/small_t_tiled.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/int8/small_t_tiled.cuh
+@@ -33,8 +33,10 @@ void launch_small_t_i8_tiled(const SmallTI8Launch& launch, CacheInput input) {
+         "the tier is not built for this query width");
+     if (launch.load_module_only) {
+         cudaKernel_t kernel = nullptr;
+-        CUDA_CHECK(cudaGetKernel(
+-            &kernel, small_t_i8_tiled_module_anchor<Geometry, TokenTile, CacheInput, Tier>));
++        // The C entry point: CUDA 12.2's template overload (const T*) cannot deduce T from a
++        // kernel template's name.
++        CUDA_CHECK(cudaGetKernel(&kernel, reinterpret_cast<const void*>(
++            &small_t_i8_tiled_module_anchor<Geometry, TokenTile, CacheInput, Tier>)));
+         return;
+     }
+     constexpr SmallTI8TierShape kShape = kSmallTI8TierShape<Tier>;
+diff --git a/src/ops/softmax_attention/dense/causal_cache/k8v4/prompt.cuh b/src/ops/softmax_attention/dense/causal_cache/k8v4/prompt.cuh
+index 6d4a161b..962ba07a 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/k8v4/prompt.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/k8v4/prompt.cuh
+@@ -12,6 +12,7 @@
+ // kernel never writes the cache itself (kv_cache_append_batch_launch does that separately before
+ // it runs), so there is no quantize-on-write path to preserve here.
+ 
++#include "core/cuda_maxnreg.h"
+ #include "ops/common/device_limits.h"
+ #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
+ #include "ops/kv_cache/hadamard_d256.cuh"
+@@ -65,7 +66,7 @@ static_assert(kCausalPromptK8V4DConsumers == 8);
+ static_assert(kCausalPromptK8V4SmemBytes <= kMaxSharedBytesPerBlock);
+ 
+ template <typename Geometry, typename Metadata>
+-__global__ __maxnreg__(120) void causal_attention_prompt_k8v4_kernel(
++__global__ NINFER_MAXNREG(120, kCausalPromptK8V4Threads) void causal_attention_prompt_k8v4_kernel(
+     const __nv_bfloat16* __restrict__ q, const std::uint8_t* __restrict__ cache_k,
+     const std::uint8_t* __restrict__ cache_v, const __half* __restrict__ cache_k_scale,
+     const std::uint8_t* __restrict__ cache_v_scale, Metadata metadata,
+diff --git a/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt.cuh b/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt.cuh
+index 7d682f8f..d289ef74 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt.cuh
+@@ -17,6 +17,7 @@
+ // instruction, so this is a fresh kernel following this fork's FP8/K8V4 prompt kernels' shape
+ // instead.
+ 
++#include "core/cuda_maxnreg.h"
+ #include "ops/common/device_limits.h"
+ #include "ops/kv_cache/hadamard_d256.cuh"
+ #include "ops/kv_cache/nvfp4_group16_codec.cuh"
+@@ -67,7 +68,7 @@ static_assert(kCausalPromptNvfp4DConsumers == 8);
+ static_assert(kCausalPromptNvfp4SmemBytes <= kMaxSharedBytesPerBlock);
+ 
+ template <typename Geometry, typename Metadata>
+-__global__ __maxnreg__(120) void causal_attention_prompt_nvfp4_kernel(
++__global__ NINFER_MAXNREG(120, kCausalPromptNvfp4Threads) void causal_attention_prompt_nvfp4_kernel(
+     const __nv_bfloat16* __restrict__ q, const std::uint8_t* __restrict__ cache_k,
+     const std::uint8_t* __restrict__ cache_v, const std::uint8_t* __restrict__ cache_k_scale,
+     const std::uint8_t* __restrict__ cache_v_scale, Metadata metadata,
+diff --git a/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast.cuh b/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast.cuh
+index 6c22f169..d2067784 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast.cuh
+@@ -45,7 +45,7 @@
+ 
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+-#include <cuda_fp4.h>
++#include "core/cuda_fp4_compat.h"
+ #include <cuda_fp8.h>
+ #include <math_constants.h>
+ 
+diff --git a/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt_q_terms.cuh b/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt_q_terms.cuh
+index 2059e390..e4656020 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt_q_terms.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/nvfp4/prompt_q_terms.cuh
+@@ -9,7 +9,7 @@
+ 
+ #include "ops/kv_cache/nvfp4_group16_codec.cuh"
+ 
+-#include <cuda_fp4.h>
++#include "core/cuda_fp4_compat.h"
+ #include <cuda_fp8.h>
+ 
+ #include <cstdint>
+diff --git a/src/ops/softmax_attention/dense/causal_cache/sm70/small_t_quant.cuh b/src/ops/softmax_attention/dense/causal_cache/sm70/small_t_quant.cuh
+index 79ae2f08..35d265ad 100644
+--- a/src/ops/softmax_attention/dense/causal_cache/sm70/small_t_quant.cuh
++++ b/src/ops/softmax_attention/dense/causal_cache/sm70/small_t_quant.cuh
+@@ -11,7 +11,7 @@
+ 
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+-#include <cuda_fp4.h>
++#include "core/cuda_fp4_compat.h"
+ #include <cuda_fp8.h>
+ 
+ #include <cstdint>

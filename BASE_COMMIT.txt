@@ -1,0 +1,13 @@
+repo_url=https://github.com/iamwavecut/ninfer-all
+commit=009f86c484dd9d476e5b521b500a85e8d0a31fb8
+commit_date=2026-12-05 20:23:51 +0100
+commit_subject=Merge pull request #645 from iamwavecut/dev/qwen4-vision-overlay
+patch=ninfer-port-sm87-cuda122.patch
+apply=git -C ninfer-all checkout 009f86c484dd9d476e5b521b500a85e8d0a31fb8 && git -C ninfer-all apply ninfer-port-sm87-cuda122.patch
+target=Jetson AGX Orin sm_87 (16 SM), CUDA 12.2.140 user-space runtime, CUDA 12.1 (12010) Tegra driver, aarch64, glibc 2.31
+build_image=nvidia/cuda:12.2.2-devel-ubuntu20.04 (native aarch64)
+
+# Reference repositories read during the audit (not patched)
+reference_v2=https://github.com/calvinvette/ninfer-jetson-orin@6670926ff007f382b2fe6fa5314e6e0db3ba5830
+reference_v2_brief_baseline=https://github.com/calvinvette/ninfer-jetson-orin@b07248f2528125aeda7550055580204541f1714c
+reference_upstream=https://github.com/Neroued/ninfer@8c115d92dbb1b11701acc0073e265142281f4227

@@ -1,0 +1,22 @@
+# Build outputs and caches
+work/
+build/
+ninfer-orin-sm87-cuda122/
+*.tar.gz
+*.tar.gz.sha256
+*.log
+
+# Model weights and artifacts
+models/
+*.ninfer
+*.gguf
+*.safetensors
+*.bin
+
+# Python & OS clutter
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+*.swp

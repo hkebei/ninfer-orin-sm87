@@ -1,0 +1,32 @@
+diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.cpp
+index 5e133d0f..fcfe86ab 100644
+--- a/src/models/qwen4_exp/executor.cpp
++++ b/src/models/qwen4_exp/executor.cpp
+@@ -60,6 +60,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <future>
+ #include <memory>
+@@ -3234,7 +3235,18 @@ struct Executor::Impl {
+             }
+             CUDA_CHECK(cudaEventCreateWithFlags(&mtp_staged, cudaEventDisableTiming));
+         }
+-        if (table && options.ngram_read.residency != NgramResidency::Ram) {
++        // On Jetson Orin (sm_87, Tegra host1x + CUDA 12.1 driver), cudaLaunchHostFunc on an
++        // auxiliary stream combined with cudaStreamWaitEvent stalls ~160 ms/round in
++        // tegra_drm_ioctl_syncpoint_wait. Skip advisory NgramDraftPrefetch by default on sm_87
++        // unless NINFER_ENABLE_DRAFT_PREFETCH=1 is explicitly set.
++        const bool skip_sm87_draft_prefetch =
++            device.rank(head).compute_capability() == 87 &&
++            ([]() {
++                const char* v = std::getenv("NINFER_ENABLE_DRAFT_PREFETCH");
++                return !v || std::string_view(v) != "1";
++            })();
++        if (table && options.ngram_read.residency != NgramResidency::Ram &&
++            !skip_sm87_draft_prefetch) {
+             draft_prefetch = std::make_unique<NgramDraftPrefetch>(
+                 device.rank(head), *table, ngram, config.eos_token_id, config.vocab_size,
+                 options.sequences, verify_width - 1);
