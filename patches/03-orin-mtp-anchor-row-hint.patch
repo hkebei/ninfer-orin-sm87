@@ -1,0 +1,18 @@
+diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.cpp
+--- a/src/models/qwen4_exp/executor.cpp
++++ b/src/models/qwen4_exp/executor.cpp
+@@ -8557,6 +8557,14 @@
+             for (const auto* sequence : drafting) { contexts.push_back(sequence->context); }
+             settle_verification_prefetch();
+             draft_prefetch->begin(std::move(contexts), anchors);
++        } else {
++            // Without NgramDraftPrefetch (skipped on sm_87, see above) nothing hints the anchors'
++            // rows before the verification reads them. Hint them from the host now, while the
++            // catch-up and the draft steps run, so the verification's read finds them cached.
++            // Advisory only (POSIX_FADV_WILLNEED through the table's hint worker); no CUDA call.
++            for (std::size_t j = 0; j < b; ++j) {
++                hint_next(*drafting[j], anchors.subspan(j, 1));
++            }
+         }
+         auto* ids        = static_cast<std::int32_t*>(mtp_ids.p);
+         const auto* at   = static_cast<const std::int32_t*>(mtp_positions.p);

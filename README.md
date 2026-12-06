@@ -4,10 +4,10 @@
 
 在 32 GB 统一内存（可用约 28.7 GiB，0 swap）的 16-SM Orin 上，**单机满血运行 `Qwen/Qwen4-35B-A3B`（UD-IQ4_XS 文本 + BF16 Vision 视觉塔 + MTP 投机解码 + 10.73 GiB 磁盘 n-gram 表 + 256K 上下文）**，在冷启动、长文预填充、视觉编码、长文解码、KV 精度与内存余量 **6 个核心维度全面超越 `llama.cpp` 基线**：
 
-- **解码吞吐**：512 思考 **`50.35 tok/s`**，长文后生成 **`52.6–56.3 tok/s`**（相对无 MTP 提速 `+22%~33%`，相对 `llama.cpp` MTP2 领先 `+11%~25%`）
+- **解码吞吐**：512 思考 **`51.6–51.7 tok/s`**（补丁 03 优化后），代码 **`55.5 tok/s`**，长文后生成 **`57–59 tok/s`**，改代码/文档复述 **`73.7–80.3 tok/s`**（开启 `--lookup-ngram`；相对无 MTP 提速 `+26%~95%`，相对 `llama.cpp` MTP2 领先 `+14%~80%`）
 - **长文预填充**：10.5K / 16.9K 实测 **`814–815 tok/s`**（无 MTP 档可达 **`895 tok/s`**，领先 `llama.cpp` `+13%~25%`）
 - **视觉编码**：1024×1024 图像 **`652.4 tok/s`**（视觉塔耗时 `0.355s`，达 `llama.cpp` 的 **`3.4×`**）
-- **内存余量**：256K `rk4v4` + Vision + MTP 全程复合压测最低余量 **`1,130 MiB`**（为 `llama.cpp` 256K 档的 **`2.7×`**）
+- **内存余量**：256K `rk4v4` + Vision + MTP 全程复合压测最低余量 **`1,092–1,130 MiB`**（叠加 `--lookup-ngram` 约 **`934–1,003 MiB`**，仍为 `llama.cpp` 256K 档的 **`2.3×+`**）
 
 ---
 
@@ -75,8 +75,10 @@
 
 - **现象与取证**：未修复前，只要同时启用 `--spec mtp` 与磁盘 `--ngram-table`，解码速度从 `41.2 tok/s` 暴跌至 **`9.9–10.9 tok/s`**（单轮 `201–203 ms`），即使换 `mmap` / `direct` / `1 GiB RAM 缓存`（命中率 82.3%）依然无解，且 `ngram stalls` 全程仅 `61–88 ms`。现场检查 `/sys/devices/platform/17000000.ga10b/load` 锁死在 **`105/1000`（GPU 闲置 ~90%）**，`gdb` 与内核栈定位到引擎线程反复卡死在 `tegra_drm_ioctl_syncpoint_wait -> dma_fence_default_wait`（调用链：`cudaStreamSynchronize ← wait_for_stream ← Executor::Impl::draft ← Qwen4ExpCore::Impl::speculative_round`）。
 - **根因**：`NgramDraftPrefetch` 在辅助流通过 `cudaLaunchHostFunc` 提交异步预读提示，再由 `join(main_stream)` 经 `cudaStreamWaitEvent` 令主推理流等待其完成；在 Tegra（`libnvrm_host1x` + `libnvcucompat` + CUDA 12.1 + `PREEMPT_RT`）上，这种跨流 host callback 同步每轮触发 **160–177 ms** syncpoint 阻塞。
-- **源码修复**（见 [`patches/02-orin-mtp-disable-draft-prefetch.patch`](patches/02-orin-mtp-disable-draft-prefetch.patch)）：在 `src/models/qwen4_exp/executor.cpp` 中，当检测到 `device.rank(head).compute_capability() == 87` 时默认跳过可选的 `NgramDraftPrefetch`（不影响任何计算正确性），并保留 `NINFER_ENABLE_DRAFT_PREFETCH=1` 开关用于调试回归。
-- **实测效果**：解码期 GPU 利用率从 **`10.5%` (`105/1000`) 拉回 `92.6%–99.8%` (`926–998/1000`)**，`d1` 单轮耗时从 `201–203 ms` 骤降至 **`34.5–35.2 ms`**，全程 `ngram_table` stall 仅 `0.53–0.86s`。
+- **源码修复**（见 [`patches/02-orin-mtp-disable-draft-prefetch.patch`](patches/02-orin-mtp-disable-draft-prefetch.patch) 与 [`patches/03-orin-mtp-anchor-row-hint.patch`](patches/03-orin-mtp-anchor-row-hint.patch)）：
+  - **补丁 02**：在 `src/models/qwen4_exp/executor.cpp` 中，当检测到 `device.rank(head).compute_capability() == 87` 时默认跳过依赖 `cudaLaunchHostFunc` 的 `NgramDraftPrefetch`（保留 `NINFER_ENABLE_DRAFT_PREFETCH=1` 回归开关）。
+  - **补丁 03**：在跳过 `NgramDraftPrefetch` 的 `else` 分支补充 8 行纯主机侧 `hint_next(*drafting[j], anchors.subspan(j, 1))`（仅 `POSIX_FADV_WILLNEED`，零 CUDA 回调），在 GPU 运行 catch-up 与草稿步的同时异步预读下一轮 anchor 行，进一步将 `ngram_table` 停顿腰斩 **`-41%`**（`p50 2.0ms → 1.0ms`）、Decode GPU 占用拉升至 **`98.0%`**，512 思考与代码解码再净涨 **`+1.35 ~ +1.38 tok/s`**（零额外内存、逐 token 无损）。
+- **实测效果**：解码期 GPU 利用率从 **`10.5%` (`105/1000`) 拉回 `98.0%` (`980/1000`)**，`d1` 单轮耗时从 `201–203 ms` 骤降至 **`33.78–34.09 ms`**。
 
 ### 5. Orin 16-SM 投机步数消融规律与 `--full-draft-head` 省内存技巧
 
@@ -99,9 +101,10 @@
 │   ├── PORT_NOTES.md                                 # 8 项 CUDA 12.2 / sm_87 移植改动 + MTP 修复详述
 │   └── BENCHMARKS.md                                 # 全量消融实验与同口径压测矩阵
 ├── patches/
-│   ├── ninfer-port-sm87-cuda122.patch                # 完整 20 文件合并补丁（构建脚本默认使用）
+│   ├── ninfer-port-sm87-cuda122.patch                # 完整 20 文件合并补丁（含 01+02+03，构建脚本默认使用）
 │   ├── 01-sm87-cuda122-port.patch                    # 原始 19 文件 sm_87 + CUDA 12.2 移植补丁
-│   └── 02-orin-mtp-disable-draft-prefetch.patch      # 1 文件 Orin MTP 同步点卡顿修复补丁
+│   ├── 02-orin-mtp-disable-draft-prefetch.patch      # Orin MTP 同步点卡顿修复补丁
+│   └── 03-orin-mtp-anchor-row-hint.patch             # Orin 纯主机侧 anchor 行异步预读优化补丁（+1.35 tok/s）
 ├── profiles/
 │   └── device-profiles-orin-16sm.json                # 16-SM Orin 实机校准路由档（开箱即用，免等校准）
 └── scripts/
@@ -193,7 +196,7 @@ cp profiles/device-profiles-orin-16sm.json /path/to/install/device-profiles-orin
 sync && echo 1 > /sys/module/nvmap/parameters/shrink_page_pools && echo 3 > /proc/sys/vm/drop_caches
 ```
 
-#### 档位 `M3`（首选推荐）：256K `rk4v4` + `c1024` + Vision + MTP `d1`（压测最低余量 `1,130 MiB`）
+#### 档位 `M3`（首选推荐）：256K `rk4v4` + `c1024` + Vision + MTP `d1` + `lookup-ngram`（压测最低余量 `~934–1,003 MiB`；关闭 `--lookup-ngram` 为 `~1,092–1,130 MiB`）
 ```bash
 CUDA_MODULE_LOADING=LAZY \
 NINFER_DEVICE_PROFILES=/path/to/install/device-profiles-orin-16sm.json \
@@ -204,10 +207,13 @@ NINFER_DEVICE_PROFILES=/path/to/install/device-profiles-orin-16sm.json \
   --max-concurrency 1 --expert-residency device \
   --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
   --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
-  --spec mtp --draft-tokens 1 --vision --host-cache-mib 0 \
+  --spec mtp --draft-tokens 1 \
+  --lookup-ngram 8 --lookup-draft-tokens 3 \
+  --vision --host-cache-mib 0 \
   --ngram-residency disk --ngram-io buffered \
   --response-store-max-mib 16 --media-cache-mib 64
 ```
+> 注：Orin 实测对比显示 `--kv-dtype rk4v4` 显著优于 `--kv-dtype nvfp4`（`nvfp4` 会令高思考 MTP 接受率由 `74.4%` 跌至 `52.7%`，掉速 `-12.3%` 且多占 44 MiB）；`--ngram-io buffered` 显著优于 `direct`（详见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)）。
 
 #### 档位 `M1b`（256K 8-bit 高精度 KV）：256K `int8` + `c512` + Vision + MTP `d1 --full-draft-head`（最低余量 `796 MiB`）
 将 `M3` 命令中的 KV/Chunk/MTP 参数替换为：
