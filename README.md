@@ -128,12 +128,12 @@
 
 ### 方式一（免编译）：直接下载预编译 Release 包
 
-前往 [GitHub Releases](https://github.com/hkebei/ninfer-orin-sm87/releases) 下载最新 `v3-patch03` 预编译压缩包（已内置纯 `sm_87` `ninfer-multicall`、**Tegra 原生 CUDA 12.2 运行时库**与 `device-profiles-orin-16sm.json`，解压即用，无需再次替换 SBSA `libcublas`）：
+前往 [GitHub Releases](https://github.com/hkebei/ninfer-orin-sm87/releases) 下载最新 `v5-tier3` 预编译压缩包（已内置纯 `sm_87` `ninfer-multicall`、**Tegra 原生 CUDA 12.2 运行时库**、75 键 `device-profiles-orin-16sm.json` 与 `trim_ninfer_proposal.py`，解压即用，无需再次替换 SBSA `libcublas`）：
 
 ```bash
-sha256sum -c ninfer-orin-sm87-cuda122-v3-patch03.tar.gz.sha256
+sha256sum -c ninfer-orin-sm87-cuda122-v5-tier3.tar.gz.sha256
 mkdir -p /opt/ninfer-orin
-tar -xzf ninfer-orin-sm87-cuda122-v3-patch03.tar.gz --strip-components=1 -C /opt/ninfer-orin
+tar -xzf ninfer-orin-sm87-cuda122-v5-tier3.tar.gz --strip-components=1 -C /opt/ninfer-orin
 ```
 
 下载并校验后可直接跳到 **步骤 2** 准备模型与 **步骤 4** 启动（生产常驻可直接套用 [`deploy/ninfer-serve.service`](deploy/ninfer-serve.service) 与 [`deploy/nvmap-preflight.sh`](deploy/nvmap-preflight.sh)）。
