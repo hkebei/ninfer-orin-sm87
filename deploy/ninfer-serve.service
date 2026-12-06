@@ -1,0 +1,49 @@
+# Example systemd service unit for NInfer v3 on NVIDIA Orin (32 GB unified memory).
+# Profile: M3 (256K rk4v4 + c1024 + GPU Vision + MTP d1 + lookup-ngram)
+#
+# Install:
+#   1. Extract the release tarball to /opt/ninfer-orin (or adjust paths below)
+#   2. Copy deploy/nvmap-preflight.sh to /opt/ninfer-orin/nvmap-preflight.sh && chmod +x
+#   3. Update model & ngram-table paths in ExecStart
+#   4. sudo cp deploy/ninfer-serve.service /etc/systemd/system/ninfer-serve.service
+#   5. sudo systemctl daemon-reload && sudo systemctl enable --now ninfer-serve
+
+[Unit]
+Description=NInfer v3 Inference Server for NVIDIA Orin sm_87 (Qwen4-35B-A3B 256K rk4v4 + Vision + MTP d1)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment="CUDA_MODULE_LOADING=LAZY"
+Environment="NINFER_DEVICE_PROFILES=/opt/ninfer-orin/device-profiles-orin-16sm.json"
+WorkingDirectory=/opt/ninfer-orin
+ExecStartPre=+/bin/mkdir -p /opt/ninfer-orin/logs
+ExecStartPre=+/opt/ninfer-orin/nvmap-preflight.sh 26 --no-kill
+ExecStart=/opt/ninfer-orin/bin/ninfer-serve \
+  /path/to/models/Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer \
+  --ngram-table /path/to/models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer \
+  --host 0.0.0.0 --port 8080 \
+  --model-id qwen4-35b-a3b \
+  --max-concurrency 1 --expert-residency device \
+  --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
+  --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
+  --spec mtp --draft-tokens 1 \
+  --lookup-ngram 8 --lookup-draft-tokens 3 \
+  --vision --cors \
+  --host-cache-mib 0 \
+  --ngram-residency disk --ngram-io buffered \
+  --response-store-max-mib 16 --media-cache-mib 64 \
+  --request-log-jsonl /opt/ninfer-orin/logs/ninfer_requests.jsonl \
+  --request-log-max-mib 16 --request-log-keep 2 \
+  --log-stats-interval-ms 5000
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

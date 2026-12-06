@@ -97,6 +97,9 @@
 ├── BASE_COMMIT.txt                                   # 上游 ninfer-all 基准提交与参考仓库清单
 ├── LICENSE                                           # MIT 协议（仅适用本仓库补丁/脚本/文档）
 ├── README.md                                         # 本说明文档
+├── deploy/
+│   ├── ninfer-serve.service                          # 生产级 systemd 服务模板（M3 档位 + LAZY 加载）
+│   └── nvmap-preflight.sh                            # 启动前 nvmap 页池满血回收与可用内存检查脚本
 ├── docs/
 │   ├── PORT_NOTES.md                                 # 8 项 CUDA 12.2 / sm_87 移植改动 + MTP 修复详述
 │   └── BENCHMARKS.md                                 # 全量消融实验与同口径压测矩阵
@@ -115,7 +118,19 @@
 
 ## 完整复现步骤 / Full Reproduction Guide
 
-### 步骤 1：在原生 ARM64 机器上 Docker 一键编译
+### 方式一（免编译）：直接下载预编译 Release 包
+
+前往 [GitHub Releases](https://github.com/hkebei/ninfer-orin-sm87/releases) 下载最新 `v3-patch03` 预编译压缩包（已内置纯 `sm_87` `ninfer-multicall`、**Tegra 原生 CUDA 12.2 运行时库**与 `device-profiles-orin-16sm.json`，解压即用，无需再次替换 SBSA `libcublas`）：
+
+```bash
+sha256sum -c ninfer-orin-sm87-cuda122-v3-patch03.tar.gz.sha256
+mkdir -p /opt/ninfer-orin
+tar -xzf ninfer-orin-sm87-cuda122-v3-patch03.tar.gz --strip-components=1 -C /opt/ninfer-orin
+```
+
+下载并校验后可直接跳到 **步骤 2** 准备模型与 **步骤 4** 启动（生产常驻可直接套用 [`deploy/ninfer-serve.service`](deploy/ninfer-serve.service) 与 [`deploy/nvmap-preflight.sh`](deploy/nvmap-preflight.sh)）。
+
+### 步骤 1（从源码编译）：在原生 ARM64 机器上 Docker 一键编译
 
 > 要求：原生 `aarch64` Linux 主机（切勿使用 QEMU 模拟，磁盘需约 25 GB 空闲空间）。  
 > 挂载 `-v "$PWD/work:/work"` 可持久化源码树与 Ninja 编译缓存，后续改补丁只需增量重编，无需重头全编。
