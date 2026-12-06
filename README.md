@@ -101,6 +101,7 @@
 │   ├── ninfer-serve.service                          # 生产级 systemd 服务模板（M3 档位 + LAZY 加载）
 │   └── nvmap-preflight.sh                            # 启动前 nvmap 页池满血回收与可用内存检查脚本
 ├── docs/
+│   ├── MODEL_AND_RUN_PARAMS.md                       # 实机运行模型名称、HuggingFace 下载直链与完整参数详解
 │   ├── PORT_NOTES.md                                 # 8 项 CUDA 12.2 / sm_87 移植改动 + MTP 修复详述
 │   └── BENCHMARKS.md                                 # 全量消融实验与同口径压测矩阵
 ├── patches/
