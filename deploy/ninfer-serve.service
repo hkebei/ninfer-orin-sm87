@@ -1,5 +1,6 @@
 # Example systemd service unit for NInfer v3 on NVIDIA Orin (32 GB unified memory).
-# Profile: M3 (256K rk4v4 + GDN FP16 + c1024 + GPU Vision + MTP d1 + lookup-ngram)
+# Profile: M3 Lossless (256K rk4v4 + GDN FP32 lossless + c1024 + GPU Vision + MTP d1 + lookup-ngram)
+# Optional: add `--gdn-state-fp16` below for ~+1.4 tok/s and ~+87 MiB extra headroom if desired.
 #
 # Install:
 #   1. Extract the release tarball to /opt/ninfer-orin (or adjust paths below)
@@ -31,7 +32,6 @@ ExecStart=/opt/ninfer-orin/bin/ninfer-serve \
   --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
   --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
   --spec mtp --draft-tokens 1 \
-  --gdn-state-fp16 \
   --lookup-ngram 8 --lookup-draft-tokens 3 \
   --vision --cors \
   --host-cache-mib 0 \

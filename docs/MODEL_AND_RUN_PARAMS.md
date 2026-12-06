@@ -1,6 +1,6 @@
 # Orin 实机运行模型、下载链接与完整启动参数
 
-> 对应运行版本：[`v5-tier3`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v5-tier3)（合入补丁 `01 + 02 + 03 + 05 + 06 + carbon_01~04` + 75 键 GGUF 校准，256K `rk4v4` + `--gdn-state-fp16` + GPU Vision + MTP `d1` + `--lookup-ngram 8/3` 生产档位 `M3`；可选 `scripts/trim_ninfer_proposal.py` 裁剪 `prop65k`）  
+> 对应运行版本：[`v5-tier3`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v5-tier3)（合入补丁 `01 + 02 + 03 + 05 + 06 + carbon_01~04` + 75 键 GGUF 校准，默认推荐 **GDN FP32 纯无损** 256K `rk4v4` + GPU Vision + MTP `d1` + `--lookup-ngram 8/3` 生产档位 `M3`；可选 `--gdn-state-fp16` 与 `scripts/trim_ninfer_proposal.py` 裁剪 `prop65k`）  
 > 目标硬件：NVIDIA Orin（32 GB 统一内存 / 约 28.7 GiB 可用，0 swap，`sm_87`，16 SM @ 1275 MHz，CUDA 12.1 驱动）
 
 ---
@@ -80,7 +80,6 @@ NINFER_DEVICE_PROFILES=/opt/ninfer-orin/device-profiles-orin-16sm.json \
   --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
   --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
   --spec mtp --draft-tokens 1 \
-  --gdn-state-fp16 \
   --lookup-ngram 8 --lookup-draft-tokens 3 \
   --vision --cors \
   --host-cache-mib 0 \

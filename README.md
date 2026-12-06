@@ -7,7 +7,7 @@
 - **解码吞吐**：长文后生成 **`65.9–69.25 tok/s`**，代码 **`63.4 tok/s`**，512 高思考 **`58.1–58.6 tok/s`**（单轮 **`29.01 ms`**），改代码/文档复述 **`85.5 tok/s`**（相对 `llama.cpp` MTP2 领先 **`+40%~100%+`**，相对初版 `ninfer-v3` 提速 **`+16%~25%`**）
 - **长文预填充**：10.5K / 16.9K 实测 **`933 / 920 tok/s`**（开启 75 键 GGUF 校准 + `carbon_01`，领先 `llama.cpp` **`+29%`**）
 - **视觉编码**：1024×1024 图像 **`652.4 tok/s`**（视觉塔耗时 `0.355s`，达 `llama.cpp` 的 **`3.4×`**）
-- **内存余量**：256K `rk4v4` + `--gdn-state-fp16` + Vision + MTP + `lookup-ngram` + `prop65k` 全程压测最低余量 **`1,207 MiB`**（空闲 `1,236–1,259 MiB`，为 `llama.cpp` 256K 档的 **`3×+`**）
+- **内存余量**：256K `rk4v4` + 纯无损 GDN FP32 + Vision + MTP + `lookup-ngram` + `prop65k` 常驻余量 **`1,119–1,149 MiB`**（可选加 `--gdn-state-fp16` 压测最低余量 **`1,207 MiB`**，为 `llama.cpp` 256K 档的 **`3×+`**）
 
 ---
 
@@ -219,7 +219,7 @@ cp profiles/device-profiles-orin-16sm.json /path/to/install/device-profiles-orin
 sync && echo 1 > /sys/module/nvmap/parameters/shrink_page_pools && echo 3 > /proc/sys/vm/drop_caches
 ```
 
-#### 档位 `M3`（首选推荐）：256K `rk4v4` + `--gdn-state-fp16` + `c1024` + Vision + MTP `d1` + `lookup-ngram`（配合 75 键校准与 `prop65k`，压测最低余量 **`1,207 MiB`**；131K 原模型约 **`1,095 MiB`**）
+#### 档位 `M3`（首选纯无损常驻）：256K `rk4v4` + GDN FP32 无损 + `c1024` + Vision + MTP `d1` + `lookup-ngram`（配合 75 键校准与 `prop65k`，实测代码 **`61.95 tok/s`**、20.5K `xhigh` 全程 **`60.22 tok/s`**（代码段 **`68.34 tok/s`**），剩余内存 **`1,119–1,149 MiB`**）
 ```bash
 CUDA_MODULE_LOADING=LAZY \
 NINFER_DEVICE_PROFILES=/path/to/install/device-profiles-orin-16sm.json \
@@ -231,16 +231,16 @@ NINFER_DEVICE_PROFILES=/path/to/install/device-profiles-orin-16sm.json \
   --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
   --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
   --spec mtp --draft-tokens 1 \
-  --gdn-state-fp16 \
   --lookup-ngram 8 --lookup-draft-tokens 3 \
   --vision --host-cache-mib 0 \
   --ngram-residency disk --ngram-io buffered \
   --response-store-max-mib 16 --media-cache-mib 64
 ```
 > 注：
-> 1. 仓库内 `profiles/device-profiles-orin-16sm.json` 已预置 **75 键完整实机校准**（含全部 28 个 `gguf_*` 路由键，自动避开 `mxfp4`），单凭此档零代码改动即可带来 `+84 tok/s` Prefill 与 `+1.3–1.4 tok/s` Decode 提升。
-> 2. 可选使用 [`scripts/trim_ninfer_proposal.py`](scripts/trim_ninfer_proposal.py) 将现有 `.ninfer` 的 `proposal_head` 流式裁剪至 65,536 行（自动保护 `eos_token_id`、写后结构校验），免重转全模型即可再省 `105.25 MiB` 内存与 `-0.6~0.7 ms/轮`。
-> 3. Orin 实测对比显示 `--kv-dtype rk4v4` 显著优于 `--kv-dtype nvfp4`（`nvfp4` 会令高思考 MTP 接受率由 `74.4%` 跌至 `52.7%`，掉速 `-12.3%` 且多占 44 MiB）；`--ngram-io buffered` 显著优于 `direct`（详见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)）。
+> 1. **100% 数学无损常驻**：默认不加 `--gdn-state-fp16`（保持 GDN 线性注意力 FP32 状态），以上全部 6 项加速（75 键校准、补丁 `03/06/carbon_01~04`、`lookup-ngram`、`prop65k`）均不改变主模型前向精度；若追求极限吞吐或额外再省 `~87 MiB` 内存，可按需追加可选参数 `--gdn-state-fp16`（代码约 `+1.4 tok/s`，长文压测余量升至 `1,207 MiB`）。
+> 2. 仓库内 `profiles/device-profiles-orin-16sm.json` 已预置 **75 键完整实机校准**（含全部 28 个 `gguf_*` 路由键，自动避开 `mxfp4`），单凭此档零代码改动即可带来 `+84 tok/s` Prefill 与 `+1.3–1.4 tok/s` Decode 提升。
+> 3. 可选使用 [`scripts/trim_ninfer_proposal.py`](scripts/trim_ninfer_proposal.py) 将现有 `.ninfer` 的 `proposal_head` 流式裁剪至 65,536 行（自动保护 `eos_token_id`、写后结构校验），免重转全模型即可再省 `105.25 MiB` 内存与 `-0.6~0.7 ms/轮`。
+> 4. Orin 实测对比显示 `--kv-dtype rk4v4` 显著优于 `--kv-dtype nvfp4`（`nvfp4` 会令高思考 MTP 接受率由 `74.4%` 跌至 `52.7%`，掉速 `-12.3%` 且多占 44 MiB）；`--ngram-io buffered` 显著优于 `direct`（详见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)）。
 
 #### 档位 `M1b`（256K 8-bit 高精度 KV）：256K `int8` + `c512` + Vision + MTP `d1 --full-draft-head`（最低余量 `796 MiB`）
 将 `M3` 命令中的 KV/Chunk/MTP 参数替换为：
