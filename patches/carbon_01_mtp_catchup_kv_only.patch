@@ -1,0 +1,95 @@
+diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.cpp
+index 8a7127a..5d89439 100644
+--- a/src/models/qwen4_exp/executor.cpp
++++ b/src/models/qwen4_exp/executor.cpp
+@@ -4777,7 +4777,7 @@ struct Executor::Impl {
+     // column.
+     void qsa_project(const QsaPlan& a, RankState& rank, std::span<const Part> parts,
+                      std::int32_t t, void* index, const std::int32_t* rope,
+-                     const VisitPlan* loop = nullptr) {
++                     const VisitPlan* loop = nullptr, bool kv_only = false) {
+         WorkspaceArena& ws   = *rank.workspace;
+         const cudaStream_t s = rank.stream;
+         const QsaPlanes p    = qsa_planes(a, rank, t, index);
+@@ -4786,6 +4786,22 @@ struct Executor::Impl {
+         const auto nq        = query_heads(a);
+         const auto kv_type   = kv_input_type();
+         const auto kv_bytes  = dtype_size(kv_type);
++        if (kv_only && loop == nullptr) {
++            project_columns({{&a.key, p.k, kv_type},
++                             {&a.value, p.v, kv_type},
++                             {&a.index, p.index}},
++                            rank.mixed, parts, ws, s);
++            const ColumnRun span = mrope ? ColumnRun{.column = 0, .count = t} : covered(parts);
++            Tensor k3(columns(p.k, d * nk, span.column, kv_bytes), kv_type, {d, nk, span.count});
++            Tensor ko(columns(p.ko, d * nk, span.column, kv_bytes), kv_type, {d, nk, span.count});
++            const Tensor axes(rank.mrope, DType::I32, {t, 3});
++            const Tensor line(const_cast<std::int32_t*>(rope) + span.column, DType::I32,
++                              {span.count});
++            const int rotary = static_cast<int>(float(d) * config.partial_rotary_factor);
++            ops::rmsnorm(k3, a.key_norm, config.rms_norm_eps, config.norm_unit_offset, ko, s);
++            ops::rope(mrope ? axes : line, rotary, config.rope_theta, options.rope_yarn, ko, s);
++            return;
++        }
+         project_columns({{&a.query, p.q},
+                          {&a.gate, p.gate},
+                          {&a.key, p.k, kv_type},
+@@ -5012,7 +5028,7 @@ struct Executor::Impl {
+                           : static_cast<std::byte*>(in.index) -
+                                 std::size_t(plan.qsa->index.rows) * std::size_t(part.column) * 2;
+         const VisitPlan* loop = plan.loop ? &*plan.loop : nullptr;
+-        qsa_project(*plan.qsa, rank, parts, t, index, in.rope - part.column, loop);
++        qsa_project(*plan.qsa, rank, parts, t, index, in.rope - part.column, loop, kv_only);
+         qsa_part(*plan.qsa, state, rank, part, t, in, kv_only);
+         if (!kv_only) { qsa_output(*plan.qsa, rank, parts, t, nullptr, loop); }
+     }
+@@ -5035,7 +5051,7 @@ struct Executor::Impl {
+         if (plan.gdn) {
+             gdn_project(*plan.gdn, rank, parts, t, loop);
+         } else {
+-            qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop);
++            qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop, kv_only);
+         }
+         for (std::size_t k = 0; k < parts.size(); ++k) {
+             const Part& part  = parts[k];
+@@ -8156,6 +8172,10 @@ struct Executor::Impl {
+             ops::hyper_connection_read(stack, plan.attn_hc.weights(!drafting), eps, ws, mixed,
+                                        &inject, s);
+         }
++        // Without an expert cache counting catch-up routes (device-resident experts), a catch-up
++        // pass needs only the cells' KV and indexer appends: skip Q/gate, sparse attention,
++        // output projection, MLP hyper-connection and router.
++        const bool kv_only              = !drafting && !cache;
+         // The target pass's rotation state, which the cells' replaces until their attention ends.
+         const bool target_axes          = std::exchange(mrope, axes);
+         std::int32_t* const target_rope = rank.mrope;
+@@ -8166,7 +8186,7 @@ struct Executor::Impl {
+                 cells.push_back(
+                     {.sequence = part.sequence, .column = part.column, .count = part.count});
+             }
+-            qsa_project(*plan.qsa, rank, cells, n, nullptr, rope);
++            qsa_project(*plan.qsa, rank, cells, n, nullptr, rope, nullptr, kv_only);
+             for (std::size_t k = 0; k < parts.size(); ++k) {
+                 const MtpPart& part     = parts[k];
+                 SequenceState& sequence = *part.sequence;
+@@ -8175,9 +8195,10 @@ struct Executor::Impl {
+                           .rope      = rope + part.column,
+                           .index     = nullptr,
+                           .tail      = drafting ? sequence.mtp_scratch_tail.p : sequence.mtp.tail.p,
+-                          .first     = part.first});
++                          .first     = part.first},
++                         kv_only);
+             }
+-            qsa_output(*plan.qsa, rank, cells, n, nullptr);
++            if (!kv_only) { qsa_output(*plan.qsa, rank, cells, n, nullptr); }
+         } catch (...) {
+             mrope      = target_axes;
+             rank.mrope = target_rope;
+@@ -8185,6 +8206,7 @@ struct Executor::Impl {
+         }
+         mrope      = target_axes;
+         rank.mrope = target_rope;
++        if (kv_only) { return; }
+         {
+             auto scope = ws.scope();
+             ops::hyper_connection_write_read(stack, Tensor(rank.y, DType::BF16, {h, n}), inject,

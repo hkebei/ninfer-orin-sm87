@@ -8,10 +8,10 @@
    "origin": "ninfer-calibrate on Orin",
    "calibration": {
     "route_catalog": "ab25a12fc10d1704",
-    "ninfer_build": "2026-12-05.6-1-g25a2c0b2-dirty",
+    "ninfer_build": "2026-12-05.6-1-gb2823b49-dirty",
     "cuda_driver": 12010,
     "cuda_runtime": 12020,
-    "date": "2026-12-06T05:39:51Z"
+    "date": "2026-12-06T15:34:46Z"
    },
    "routes": {
     "attn_i8_small/h24/int8/w1": [
@@ -422,6 +422,222 @@
      [
       2147483647,
       "on"
+     ]
+    ],
+    "gguf_matrix/iq4_nl": [
+     [
+      64,
+      ""
+     ],
+     [
+      4096,
+      "async"
+     ]
+    ],
+    "gguf_matrix/iq4_xs": [
+     [
+      4096,
+      ""
+     ]
+    ],
+    "gguf_matrix/q4_k": [
+     [
+      16,
+      ""
+     ],
+     [
+      17,
+      "async"
+     ],
+     [
+      32,
+      ""
+     ],
+     [
+      4096,
+      "async"
+     ]
+    ],
+    "gguf_matrix/q5_k": [
+     [
+      16,
+      ""
+     ],
+     [
+      4096,
+      "async"
+     ]
+    ],
+    "gguf_matrix/q8_0": [
+     [
+      32,
+      ""
+     ],
+     [
+      4096,
+      "async"
+     ]
+    ],
+    "gguf_moe_columns/iq4_nl/spread": [
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/iq4_nl/whole": [
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/iq4_xs/spread": [
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/iq4_xs/whole": [
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/q4_k/spread": [
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/q4_k/whole": [
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/q5_k/spread": [
+     [
+      2,
+      ""
+     ],
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/q5_k/whole": [
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/q6_k/spread": [
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/q6_k/whole": [
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_columns/q8_0/spread": [
+     [
+      8,
+      ""
+     ]
+    ],
+    "gguf_moe_columns/q8_0/whole": [
+     [
+      2,
+      ""
+     ],
+     [
+      8,
+      "one"
+     ]
+    ],
+    "gguf_moe_matrix/iq4_nl": [
+     [
+      1024,
+      "async"
+     ]
+    ],
+    "gguf_moe_matrix/iq4_xs": [
+     [
+      1024,
+      "async"
+     ]
+    ],
+    "gguf_moe_matrix/q4_k": [
+     [
+      1024,
+      "async"
+     ]
+    ],
+    "gguf_moe_matrix/q5_k": [
+     [
+      1024,
+      "async"
+     ]
+    ],
+    "gguf_moe_matrix/q8_0": [
+     [
+      1024,
+      "async"
+     ]
+    ],
+    "gguf_moe_up/q4_k": [
+     [
+      4,
+      ""
+     ]
+    ],
+    "gguf_moe_up/q6_k": [
+     [
+      1,
+      ""
+     ],
+     [
+      4,
+      "cooperative"
+     ]
+    ],
+    "gguf_moe_vector/q4_k": [
+     [
+      8,
+      ""
+     ]
+    ],
+    "gguf_moe_vector/q6_k": [
+     [
+      4,
+      "cooperative"
+     ],
+     [
+      8,
+      ""
+     ]
+    ],
+    "gguf_vector/q4_k": [
+     [
+      8,
+      ""
+     ]
+    ],
+    "gguf_vector/q6_k": [
+     [
+      5,
+      "cooperative"
+     ],
+     [
+      7,
+      ""
+     ],
+     [
+      8,
+      "cooperative"
      ]
     ]
    }

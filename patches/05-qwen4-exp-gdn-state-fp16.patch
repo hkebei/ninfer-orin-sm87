@@ -1,0 +1,48 @@
+diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.cpp
+index 8a7127a0..6d7b6018 100644
+--- a/src/models/qwen4_exp/executor.cpp
++++ b/src/models/qwen4_exp/executor.cpp
+@@ -3092,7 +3092,8 @@ struct Executor::Impl {
+                 .value_heads    = g.value_heads,
+                 .value_head_dim = static_cast<std::int32_t>(config.linear_value_head_dim),
+                 .key_head_dim   = static_cast<std::int32_t>(config.linear_key_head_dim),
+-                .slot_count     = static_cast<std::int32_t>(options.sequences),
++                .slot_count      = static_cast<std::int32_t>(options.sequences),
++                .recurrent_dtype = options.gdn_state_fp16 ? DType::FP16 : DType::FP32,
+             };
+             LayoutBuilder builder;
+             const auto layout = plan_linear_attention_state_pool(builder, spec);
+@@ -4643,7 +4644,7 @@ struct Executor::Impl {
+                                                beta.view({nv, n, 1}), scale, states, Tensor{}, slot,
+                                                record->key, record->value, record->gate, o4, s);
+         } else {
+-            Tensor ssm(state.ssm.data, DType::FP32, {dh, dh, nv});
++            Tensor ssm(state.ssm.data, state.ssm.dtype, {dh, dh, nv});
+             auto scope = ws.scope();
+             ops::gated_delta_net(q3, k3, v3, gate, beta, scale, true, ws, ssm, o, s);
+         }
+diff --git a/src/models/qwen4_exp/executor.h b/src/models/qwen4_exp/executor.h
+index 609f7389..71679c93 100644
+--- a/src/models/qwen4_exp/executor.h
++++ b/src/models/qwen4_exp/executor.h
+@@ -77,6 +77,8 @@ struct ExecutorOptions {
+     // How the sparse-attention layers store their paged KV: any storage kv_cache_append writes
+     // for two heads of 256.
+     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
++    // Keep each Gated DeltaNet layer's recurrent state in FP16 instead of FP32 (--gdn-state-fp16).
++    bool gdn_state_fp16 = false;
+     // Positions of each sparse-attention layer's KV a sequence keeps in device memory; 0 keeps
+     // all of them. Fewer than max_context streams those layers (ops/kv_stream.h): their paged KV
+     // lives in pinned host memory, and the device keeps that many positions' blocks (at least
+diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_exp_core.cpp
+index 5c987234..a04dfc6d 100644
+--- a/src/runtime/engine/qwen4_exp_core.cpp
++++ b/src/runtime/engine/qwen4_exp_core.cpp
+@@ -449,6 +449,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
+     executor.hybrid_experts = options.hybrid_experts;
+     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
+     executor.kv_cache                 = options.kv_cache;
++    executor.gdn_state_fp16           = options.gdn_state_fp16;
+     // Host and disk experts trade device KV for expert slots by default; device experts stream it
+     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
+     // positions with the MTP block, which keeping them resident does not fit).

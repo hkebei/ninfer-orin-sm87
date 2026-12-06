@@ -1,0 +1,113 @@
+diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.cpp
+index 8a7127a..3e5e59e 100644
+--- a/src/models/qwen4_exp/executor.cpp
++++ b/src/models/qwen4_exp/executor.cpp
+@@ -4240,6 +4240,11 @@ struct Executor::Impl {
+     // the reading rank's stream.
+     void await_rows(RankState& reader) {
+         if (rows_waited) { return; }
++        if (!table->async_in_flight()) {
++            table->wait();
++            rows_waited = true;
++            return;
++        }
+         StallEvents& events = stall_events[stall_next];
+         stall_next          = (stall_next + 1) % stall_events.size();
+         if (events.wanted == nullptr) {
+diff --git a/src/models/qwen4_exp/ngram_table.cpp b/src/models/qwen4_exp/ngram_table.cpp
+index 6e82b92..334496c 100644
+--- a/src/models/qwen4_exp/ngram_table.cpp
++++ b/src/models/qwen4_exp/ngram_table.cpp
+@@ -960,6 +960,31 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
+         }
+     }
+     if (cache_) { admissions_.insert(admissions_.end(), misses_.begin(), misses_.end()); }
++    rows_.fetch_add(row_ids.size(), std::memory_order_relaxed);
++    resident_hits_.fetch_add(hits, std::memory_order_relaxed);
++    batch_ids_       = row_ids;
++    batch_out_       = out;
++    pending_         = true;
++    async_in_flight_ = false;
++    if (options_.io == NgramIo::Buffered && misses_.size() <= kInlineRows) {
++        // Rows the page cache holds are read here at once (even when io_uring is active): a decode
++        // pass's few dozen rows then need no hand-off to the worker thread or io_uring_enter.
++        std::size_t kept = 0;
++        for (const auto i : misses_) {
++            const std::uint64_t offset = row_ids[i] * rb;
++            const auto segment         = static_cast<std::size_t>(
++                std::upper_bound(starts_.begin(), starts_.end(), offset) - starts_.begin() - 1);
++            const auto& part           = layout_.segments[segment];
++            const std::uint64_t local  = offset - starts_[segment];
++            if (local + rb > part.bytes ||
++                !files_[segment]->read_resident(part.file_offset + local, out.data() + i * rb, rb)) {
++                misses_[kept++] = i;
++            }
++        }
++        misses_.resize(kept);
++    }
++    if (misses_.empty()) { return; }
++    async_in_flight_ = true;
+     if (queue_) {
+         reads_.clear();
+         for (const auto i : misses_) {
+@@ -981,29 +1006,6 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
+             }
+         }
+     }
+-    rows_.fetch_add(row_ids.size(), std::memory_order_relaxed);
+-    resident_hits_.fetch_add(hits, std::memory_order_relaxed);
+-    batch_ids_ = row_ids;
+-    batch_out_ = out;
+-    pending_   = true;
+-    if (!queue_ && options_.io == NgramIo::Buffered && misses_.size() <= kInlineRows) {
+-        // Rows the page cache holds are read here at once: a decode pass's few dozen rows then
+-        // need no hand-off to the threads, whose wake-ups would cost more than the reads.
+-        std::size_t kept = 0;
+-        for (const auto i : misses_) {
+-            const std::uint64_t offset = row_ids[i] * rb;
+-            const auto segment         = static_cast<std::size_t>(
+-                std::upper_bound(starts_.begin(), starts_.end(), offset) - starts_.begin() - 1);
+-            const auto& part           = layout_.segments[segment];
+-            const std::uint64_t local  = offset - starts_[segment];
+-            if (local + rb > part.bytes ||
+-                !files_[segment]->read_resident(part.file_offset + local, out.data() + i * rb, rb)) {
+-                misses_[kept++] = i;
+-            }
+-        }
+-        misses_.resize(kept);
+-    }
+-    if (misses_.empty()) { return; }
+     if (queue_) {
+         pool_->start(1, [this](std::size_t) { queue_->read(reads_); });
+         return;
+@@ -1024,7 +1026,8 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
+ 
+ void NgramTableReader::wait() {
+     if (!pending_) { return; }
+-    pending_ = false;
++    pending_         = false;
++    async_in_flight_ = false;
+     std::exception_ptr failure;
+     try {
+         pool_->finish();
+diff --git a/src/models/qwen4_exp/ngram_table.h b/src/models/qwen4_exp/ngram_table.h
+index 55e58e6..9d03abd 100644
+--- a/src/models/qwen4_exp/ngram_table.h
++++ b/src/models/qwen4_exp/ngram_table.h
+@@ -81,6 +81,8 @@ public:
+     // the caller until wait(), which also copies a row the batch repeats (options().dedupe). One
+     // batch at a time. A row id past the table throws std::out_of_range.
+     void submit(std::span<const std::uint64_t> row_ids, std::span<std::uint8_t> out);
++    // Whether the batch submit() started still has uncached rows queued on the I/O worker.
++    [[nodiscard]] bool async_in_flight() const noexcept { return async_in_flight_; }
+     // Waits for the batch submit() started, reading with the pool, and rethrows a failed read as
+     // std::runtime_error.
+     void wait();
+@@ -150,6 +152,7 @@ private:
+     std::span<std::uint8_t> batch_out_;
+     std::chrono::steady_clock::time_point batch_start_;
+     bool pending_ = false;
++    bool async_in_flight_ = false;
+ 
+     std::atomic<std::uint64_t> rows_{0}, resident_hits_{0}, batches_{0}, latency_ns_{0};
+     std::array<std::atomic<std::uint64_t>, NgramTableStats::kLatencyBuckets> histogram_{};

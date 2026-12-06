@@ -4,10 +4,10 @@
 
 在 32 GB 统一内存（可用约 28.7 GiB，0 swap）的 16-SM Orin 上，**单机满血运行 `Qwen/Qwen4-35B-A3B`（UD-IQ4_XS 文本 + BF16 Vision 视觉塔 + MTP 投机解码 + 10.73 GiB 磁盘 n-gram 表 + 256K 上下文）**，在冷启动、长文预填充、视觉编码、长文解码、KV 精度与内存余量 **6 个核心维度全面超越 `llama.cpp` 基线**：
 
-- **解码吞吐**：512 思考 **`51.6–51.7 tok/s`**（补丁 03 优化后），代码 **`55.5 tok/s`**，长文后生成 **`57–59 tok/s`**，改代码/文档复述 **`73.7–80.3 tok/s`**（开启 `--lookup-ngram`；相对无 MTP 提速 `+26%~95%`，相对 `llama.cpp` MTP2 领先 `+14%~80%`）
-- **长文预填充**：10.5K / 16.9K 实测 **`814–815 tok/s`**（无 MTP 档可达 **`895 tok/s`**，领先 `llama.cpp` `+13%~25%`）
+- **解码吞吐**：长文后生成 **`65.9–69.25 tok/s`**，代码 **`63.4 tok/s`**，512 高思考 **`58.1–58.6 tok/s`**（单轮 **`29.01 ms`**），改代码/文档复述 **`85.5 tok/s`**（相对 `llama.cpp` MTP2 领先 **`+40%~100%+`**，相对初版 `ninfer-v3` 提速 **`+16%~25%`**）
+- **长文预填充**：10.5K / 16.9K 实测 **`933 / 920 tok/s`**（开启 75 键 GGUF 校准 + `carbon_01`，领先 `llama.cpp` **`+29%`**）
 - **视觉编码**：1024×1024 图像 **`652.4 tok/s`**（视觉塔耗时 `0.355s`，达 `llama.cpp` 的 **`3.4×`**）
-- **内存余量**：256K `rk4v4` + Vision + MTP 全程复合压测最低余量 **`1,092–1,130 MiB`**（叠加 `--lookup-ngram` 约 **`934–1,003 MiB`**，仍为 `llama.cpp` 256K 档的 **`2.3×+`**）
+- **内存余量**：256K `rk4v4` + `--gdn-state-fp16` + Vision + MTP + `lookup-ngram` + `prop65k` 全程压测最低余量 **`1,207 MiB`**（空闲 `1,236–1,259 MiB`，为 `llama.cpp` 256K 档的 **`3×+`**）
 
 ---
 
@@ -105,14 +105,21 @@
 │   ├── PORT_NOTES.md                                 # 8 项 CUDA 12.2 / sm_87 移植改动 + MTP 修复详述
 │   └── BENCHMARKS.md                                 # 全量消融实验与同口径压测矩阵
 ├── patches/
-│   ├── ninfer-port-sm87-cuda122.patch                # 完整 20 文件合并补丁（含 01+02+03，构建脚本默认使用）
+│   ├── ninfer-port-sm87-cuda122.patch                # 完整 26 文件合并补丁（含 01+02+03+05+06+carbon_01~04，构建脚本默认使用）
 │   ├── 01-sm87-cuda122-port.patch                    # 原始 19 文件 sm_87 + CUDA 12.2 移植补丁
 │   ├── 02-orin-mtp-disable-draft-prefetch.patch      # Orin MTP 同步点卡顿修复补丁
-│   └── 03-orin-mtp-anchor-row-hint.patch             # Orin 纯主机侧 anchor 行异步预读优化补丁（+1.35 tok/s）
+│   ├── 03-orin-mtp-anchor-row-hint.patch             # Orin 纯主机侧 anchor 行异步预读优化（+1.35 tok/s）
+│   ├── 05-qwen4-exp-gdn-state-fp16.patch             # 6 行接入 qwen4_exp --gdn-state-fp16（+1.3 tok/s，净省 +87 MiB）
+│   ├── 06-sm87-moe-decode-occupancy-knobs.patch      # sm_87 MoE T<=2 活跃块 4→6/5（0 spill，单项狂涨 +3.8~4.2 tok/s）
+│   ├── carbon_01_mtp_catchup_kv_only.patch           # 裁剪 mtp_catch_up 32.3 MB 死权重 + 挽回 MTP prefill 掉速（+35 tok/s prefill）
+│   ├── carbon_02_ngram_inline_resident_fastpath.patch # 修复 io_uring 下误关页缓存内联直读 + 免除命中态计时事件
+│   ├── carbon_03_gguf_16sm_fusion_unroll.patch       # 16-SM GGUF jobs 融合预算放宽 + Q5_K/Q6_K/Q8_0 KS=2048/4096 静态展开
+│   └── carbon_04_hc_down_16sm_tailwave.patch         # 消除超连接 hc_down_narrow_q8 65→64 CTA 16-SM 尾波串行
 ├── profiles/
-│   └── device-profiles-orin-16sm.json                # 16-SM Orin 实机校准路由档（开箱即用，免等校准）
+│   └── device-profiles-orin-16sm.json                # 16-SM Orin 实机 75 键完整校准档（含 28 个 GGUF 路由键，开箱即用）
 └── scripts/
-    └── build-arm64-cuda122.sh                        # 原生 ARM64 Docker 一键编译 + 静态校验 + 打包脚本
+    ├── build-arm64-cuda122.sh                        # 原生 ARM64 Docker 一键编译（默认含补丁 06 宏）+ 静态校验 + 打包脚本
+    └── trim_ninfer_proposal.py                       # 纯标准库流式裁剪 .ninfer proposal_head（131K→65K，净省 105 MiB + -0.7 ms/轮）
 ```
 
 ---
@@ -212,7 +219,7 @@ cp profiles/device-profiles-orin-16sm.json /path/to/install/device-profiles-orin
 sync && echo 1 > /sys/module/nvmap/parameters/shrink_page_pools && echo 3 > /proc/sys/vm/drop_caches
 ```
 
-#### 档位 `M3`（首选推荐）：256K `rk4v4` + `c1024` + Vision + MTP `d1` + `lookup-ngram`（压测最低余量 `~934–1,003 MiB`；关闭 `--lookup-ngram` 为 `~1,092–1,130 MiB`）
+#### 档位 `M3`（首选推荐）：256K `rk4v4` + `--gdn-state-fp16` + `c1024` + Vision + MTP `d1` + `lookup-ngram`（配合 75 键校准与 `prop65k`，压测最低余量 **`1,207 MiB`**；131K 原模型约 **`1,095 MiB`**）
 ```bash
 CUDA_MODULE_LOADING=LAZY \
 NINFER_DEVICE_PROFILES=/path/to/install/device-profiles-orin-16sm.json \
@@ -224,12 +231,16 @@ NINFER_DEVICE_PROFILES=/path/to/install/device-profiles-orin-16sm.json \
   --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
   --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
   --spec mtp --draft-tokens 1 \
+  --gdn-state-fp16 \
   --lookup-ngram 8 --lookup-draft-tokens 3 \
   --vision --host-cache-mib 0 \
   --ngram-residency disk --ngram-io buffered \
   --response-store-max-mib 16 --media-cache-mib 64
 ```
-> 注：Orin 实测对比显示 `--kv-dtype rk4v4` 显著优于 `--kv-dtype nvfp4`（`nvfp4` 会令高思考 MTP 接受率由 `74.4%` 跌至 `52.7%`，掉速 `-12.3%` 且多占 44 MiB）；`--ngram-io buffered` 显著优于 `direct`（详见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)）。
+> 注：
+> 1. 仓库内 `profiles/device-profiles-orin-16sm.json` 已预置 **75 键完整实机校准**（含全部 28 个 `gguf_*` 路由键，自动避开 `mxfp4`），单凭此档零代码改动即可带来 `+84 tok/s` Prefill 与 `+1.3–1.4 tok/s` Decode 提升。
+> 2. 可选使用 [`scripts/trim_ninfer_proposal.py`](scripts/trim_ninfer_proposal.py) 将现有 `.ninfer` 的 `proposal_head` 流式裁剪至 65,536 行（自动保护 `eos_token_id`、写后结构校验），免重转全模型即可再省 `105.25 MiB` 内存与 `-0.6~0.7 ms/轮`。
+> 3. Orin 实测对比显示 `--kv-dtype rk4v4` 显著优于 `--kv-dtype nvfp4`（`nvfp4` 会令高思考 MTP 接受率由 `74.4%` 跌至 `52.7%`，掉速 `-12.3%` 且多占 44 MiB）；`--ngram-io buffered` 显著优于 `direct`（详见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)）。
 
 #### 档位 `M1b`（256K 8-bit 高精度 KV）：256K `int8` + `c512` + Vision + MTP `d1 --full-draft-head`（最低余量 `796 MiB`）
 将 `M3` 命令中的 KV/Chunk/MTP 参数替换为：

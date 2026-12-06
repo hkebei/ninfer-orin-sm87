@@ -1,0 +1,79 @@
+diff --git a/src/ops/linear/gguf/ggml_bridge_vec.cuh b/src/ops/linear/gguf/ggml_bridge_vec.cuh
+index 8d46a132..86d8e2e2 100644
+--- a/src/ops/linear/gguf/ggml_bridge_vec.cuh
++++ b/src/ops/linear/gguf/ggml_bridge_vec.cuh
+@@ -1869,6 +1869,17 @@ inline constexpr int kUpPasses      = 2;
+ inline constexpr int kUpRows        = kUpWarps * kUpPasses;
+ inline constexpr int kUpGroupBlocks = QK8_1 / kUpRows;
+ 
++// Resident blocks the up kernel asks of ptxas. Narrow calls (T <= 2: one decode or MTP token, a
++// verification of two) may ask for more: on a 16-SM Orin (sm_87) more warps a multiprocessor keep
++// more weight loads in flight against LPDDR5 latency. With nvcc 12.2 for sm_87, 6 fits T = 1 and 2
++// in 80 registers without spills (T = 4 would spill, so it keeps 4). The default keeps every
++// build's code as before; -DNINFER_MOE_UP_NARROW_MIN_BLOCKS=6 is the experiment.
++#ifndef NINFER_MOE_UP_NARROW_MIN_BLOCKS
++#    define NINFER_MOE_UP_NARROW_MIN_BLOCKS 4
++#endif
++template <int T>
++inline constexpr int kUpMinBlocks = T <= 2 ? NINFER_MOE_UP_NARROW_MIN_BLOCKS : 4;
++
+ // Block (x, y) takes rows [8 x, 8 x + 8) of slot y's gate and up, warp w rows 4 pass + w;
+ // every pass's rows and every slice are unrolled with unconditional loads, so a lane's weight
+ // loads are all issued before its products. Lane l accumulates slices l, l + 32, ... in that
+@@ -1876,7 +1887,7 @@ inline constexpr int kUpGroupBlocks = QK8_1 / kUpRows;
+ // middles the last of a group's four blocks to finish then quantizes the group's 32 values of
+ // every pair (one warp per pair, quantize_vector_kernel's arithmetic).
+ template <ggml_type type, int T, bool Cooperative, int K>
+-__launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
++__launch_bounds__(kUpWarps * 32, kUpMinBlocks<T>) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
+     ninfer::pdl::arch_enter();
+     using D                   = Decoder<type>;
+     constexpr int kTable      = D::kTableWords > 0 ? D::kTableWords : 4;
+@@ -2100,7 +2111,7 @@ inline constexpr int kDownHalves = Slices <= 16 ? 2 : 1;
+ // slot y's down rows; every pass and slice is unrolled with unconditional loads as in
+ // moe_decode_up, and a lane's two rows share each input load.
+ template <ggml_type type, int T, int W, int Passes>
+-__launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
++__device__ __forceinline__ void moe_decode_down_body(MoeDecodeDownArgs p) {
+     ninfer::pdl::arch_enter();
+     using D                 = Decoder<type>;
+     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
+@@ -2275,6 +2286,23 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
+     if (threadIdx.x == 0) { *p.counter = 0; }
+ }
+ 
++template <ggml_type type, int T, int W, int Passes>
++__launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
++    moe_decode_down_body<type, T, W, Passes>(p);
++}
++
++// The same rows at a verification of two (T == 2) with N resident blocks asked of ptxas
++// (-DNINFER_MOE_DOWN_NARROW_MIN_BLOCKS=N, the Orin experiment beside the up kernel's): unset, the
++// launch keeps moe_decode_down_kernel, where Q4_K at T = 2 takes 128 registers, four blocks an SM
++// on sm_87; with nvcc 12.2, 5 fits it in 96 registers without spills.
++#if defined(NINFER_MOE_DOWN_NARROW_MIN_BLOCKS) && NINFER_MOE_DOWN_NARROW_MIN_BLOCKS > 0
++template <ggml_type type, int T, int W, int Passes>
++__launch_bounds__(kVecWarps * 32, NINFER_MOE_DOWN_NARROW_MIN_BLOCKS) __global__
++void moe_decode_down_narrow_kernel(MoeDecodeDownArgs p) {
++    moe_decode_down_body<type, T, W, Passes>(p);
++}
++#endif
++
+ // The prepared down product of one token, row-major: block x takes rows [16 x, 16 x + 16) of
+ // every slot's expert, warp w rows 16 x + 2 w and the next (a lane both, or with half warps one
+ // each). A row's weighted products of all the call's pairs are summed in fixed point in registers
+@@ -2440,6 +2468,14 @@ void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
+     }
+     const int per_block = 2 * kDownHalves<W / 32> * kVecWarps * kDecodeRowPasses;
+     const int groups    = (args.rows + per_block - 1) / per_block;
++#if defined(NINFER_MOE_DOWN_NARROW_MIN_BLOCKS) && NINFER_MOE_DOWN_NARROW_MIN_BLOCKS > 0
++    if constexpr (T == 2) {
++        ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kVecWarps * 32, 0, stream,
++                                 moe_decode_down_narrow_kernel<type, T, W, kDecodeRowPasses>, args);
++        check(cudaGetLastError(), "moe decode down launch");
++        return;
++    }
++#endif
+     ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kVecWarps * 32, 0, stream,
+                              moe_decode_down_kernel<type, T, W, kDecodeRowPasses>, args);
+     check(cudaGetLastError(), "moe decode down launch");

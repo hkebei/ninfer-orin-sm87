@@ -237,7 +237,7 @@ index a66da8c7..7652b535 100644
              message += "; CUDA device " + std::to_string(context.device) + " has " +
                         std::to_string(capability / 10) + "." + std::to_string(capability % 10);
 diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.cpp
-index 5e133d0f..8a7127a0 100644
+index 5e133d0f..c6ad48cd 100644
 --- a/src/models/qwen4_exp/executor.cpp
 +++ b/src/models/qwen4_exp/executor.cpp
 @@ -60,6 +60,7 @@
@@ -248,7 +248,17 @@ index 5e133d0f..8a7127a0 100644
  #include <cstring>
  #include <future>
  #include <memory>
-@@ -3234,7 +3235,18 @@ struct Executor::Impl {
+@@ -3091,7 +3092,8 @@ struct Executor::Impl {
+                 .value_heads    = g.value_heads,
+                 .value_head_dim = static_cast<std::int32_t>(config.linear_value_head_dim),
+                 .key_head_dim   = static_cast<std::int32_t>(config.linear_key_head_dim),
+-                .slot_count     = static_cast<std::int32_t>(options.sequences),
++                .slot_count      = static_cast<std::int32_t>(options.sequences),
++                .recurrent_dtype = options.gdn_state_fp16 ? DType::FP16 : DType::FP32,
+             };
+             LayoutBuilder builder;
+             const auto layout = plan_linear_attention_state_pool(builder, spec);
+@@ -3234,7 +3236,18 @@ struct Executor::Impl {
              }
              CUDA_CHECK(cudaEventCreateWithFlags(&mtp_staged, cudaEventDisableTiming));
          }
@@ -268,7 +278,119 @@ index 5e133d0f..8a7127a0 100644
              draft_prefetch = std::make_unique<NgramDraftPrefetch>(
                  device.rank(head), *table, ngram, config.eos_token_id, config.vocab_size,
                  options.sequences, verify_width - 1);
-@@ -8545,6 +8557,14 @@ struct Executor::Impl {
+@@ -4228,6 +4241,11 @@ struct Executor::Impl {
+     // the reading rank's stream.
+     void await_rows(RankState& reader) {
+         if (rows_waited) { return; }
++        if (!table->async_in_flight()) {
++            table->wait();
++            rows_waited = true;
++            return;
++        }
+         StallEvents& events = stall_events[stall_next];
+         stall_next          = (stall_next + 1) % stall_events.size();
+         if (events.wanted == nullptr) {
+@@ -4631,7 +4649,7 @@ struct Executor::Impl {
+                                                beta.view({nv, n, 1}), scale, states, Tensor{}, slot,
+                                                record->key, record->value, record->gate, o4, s);
+         } else {
+-            Tensor ssm(state.ssm.data, DType::FP32, {dh, dh, nv});
++            Tensor ssm(state.ssm.data, state.ssm.dtype, {dh, dh, nv});
+             auto scope = ws.scope();
+             ops::gated_delta_net(q3, k3, v3, gate, beta, scale, true, ws, ssm, o, s);
+         }
+@@ -4765,7 +4783,7 @@ struct Executor::Impl {
+     // column.
+     void qsa_project(const QsaPlan& a, RankState& rank, std::span<const Part> parts,
+                      std::int32_t t, void* index, const std::int32_t* rope,
+-                     const VisitPlan* loop = nullptr) {
++                     const VisitPlan* loop = nullptr, bool kv_only = false) {
+         WorkspaceArena& ws   = *rank.workspace;
+         const cudaStream_t s = rank.stream;
+         const QsaPlanes p    = qsa_planes(a, rank, t, index);
+@@ -4774,6 +4792,22 @@ struct Executor::Impl {
+         const auto nq        = query_heads(a);
+         const auto kv_type   = kv_input_type();
+         const auto kv_bytes  = dtype_size(kv_type);
++        if (kv_only && loop == nullptr) {
++            project_columns({{&a.key, p.k, kv_type},
++                             {&a.value, p.v, kv_type},
++                             {&a.index, p.index}},
++                            rank.mixed, parts, ws, s);
++            const ColumnRun span = mrope ? ColumnRun{.column = 0, .count = t} : covered(parts);
++            Tensor k3(columns(p.k, d * nk, span.column, kv_bytes), kv_type, {d, nk, span.count});
++            Tensor ko(columns(p.ko, d * nk, span.column, kv_bytes), kv_type, {d, nk, span.count});
++            const Tensor axes(rank.mrope, DType::I32, {t, 3});
++            const Tensor line(const_cast<std::int32_t*>(rope) + span.column, DType::I32,
++                              {span.count});
++            const int rotary = static_cast<int>(float(d) * config.partial_rotary_factor);
++            ops::rmsnorm(k3, a.key_norm, config.rms_norm_eps, config.norm_unit_offset, ko, s);
++            ops::rope(mrope ? axes : line, rotary, config.rope_theta, options.rope_yarn, ko, s);
++            return;
++        }
+         project_columns({{&a.query, p.q},
+                          {&a.gate, p.gate},
+                          {&a.key, p.k, kv_type},
+@@ -5000,7 +5034,7 @@ struct Executor::Impl {
+                           : static_cast<std::byte*>(in.index) -
+                                 std::size_t(plan.qsa->index.rows) * std::size_t(part.column) * 2;
+         const VisitPlan* loop = plan.loop ? &*plan.loop : nullptr;
+-        qsa_project(*plan.qsa, rank, parts, t, index, in.rope - part.column, loop);
++        qsa_project(*plan.qsa, rank, parts, t, index, in.rope - part.column, loop, kv_only);
+         qsa_part(*plan.qsa, state, rank, part, t, in, kv_only);
+         if (!kv_only) { qsa_output(*plan.qsa, rank, parts, t, nullptr, loop); }
+     }
+@@ -5023,7 +5057,7 @@ struct Executor::Impl {
+         if (plan.gdn) {
+             gdn_project(*plan.gdn, rank, parts, t, loop);
+         } else {
+-            qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop);
++            qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop, kv_only);
+         }
+         for (std::size_t k = 0; k < parts.size(); ++k) {
+             const Part& part  = parts[k];
+@@ -8144,6 +8178,10 @@ struct Executor::Impl {
+             ops::hyper_connection_read(stack, plan.attn_hc.weights(!drafting), eps, ws, mixed,
+                                        &inject, s);
+         }
++        // Without an expert cache counting catch-up routes (device-resident experts), a catch-up
++        // pass needs only the cells' KV and indexer appends: skip Q/gate, sparse attention,
++        // output projection, MLP hyper-connection and router.
++        const bool kv_only              = !drafting && !cache;
+         // The target pass's rotation state, which the cells' replaces until their attention ends.
+         const bool target_axes          = std::exchange(mrope, axes);
+         std::int32_t* const target_rope = rank.mrope;
+@@ -8154,7 +8192,7 @@ struct Executor::Impl {
+                 cells.push_back(
+                     {.sequence = part.sequence, .column = part.column, .count = part.count});
+             }
+-            qsa_project(*plan.qsa, rank, cells, n, nullptr, rope);
++            qsa_project(*plan.qsa, rank, cells, n, nullptr, rope, nullptr, kv_only);
+             for (std::size_t k = 0; k < parts.size(); ++k) {
+                 const MtpPart& part     = parts[k];
+                 SequenceState& sequence = *part.sequence;
+@@ -8163,9 +8201,10 @@ struct Executor::Impl {
+                           .rope      = rope + part.column,
+                           .index     = nullptr,
+                           .tail      = drafting ? sequence.mtp_scratch_tail.p : sequence.mtp.tail.p,
+-                          .first     = part.first});
++                          .first     = part.first},
++                         kv_only);
+             }
+-            qsa_output(*plan.qsa, rank, cells, n, nullptr);
++            if (!kv_only) { qsa_output(*plan.qsa, rank, cells, n, nullptr); }
+         } catch (...) {
+             mrope      = target_axes;
+             rank.mrope = target_rope;
+@@ -8173,6 +8212,7 @@ struct Executor::Impl {
+         }
+         mrope      = target_axes;
+         rank.mrope = target_rope;
++        if (kv_only) { return; }
+         {
+             auto scope = ws.scope();
+             ops::hyper_connection_write_read(stack, Tensor(rank.y, DType::BF16, {h, n}), inject,
+@@ -8545,6 +8585,14 @@ struct Executor::Impl {
              for (const auto* sequence : drafting) { contexts.push_back(sequence->context); }
              settle_verification_prefetch();
              draft_prefetch->begin(std::move(contexts), anchors);
@@ -283,6 +405,600 @@ index 5e133d0f..8a7127a0 100644
          }
          auto* ids        = static_cast<std::int32_t*>(mtp_ids.p);
          const auto* at   = static_cast<const std::int32_t*>(mtp_positions.p);
+diff --git a/src/models/qwen4_exp/executor.h b/src/models/qwen4_exp/executor.h
+index 609f7389..71679c93 100644
+--- a/src/models/qwen4_exp/executor.h
++++ b/src/models/qwen4_exp/executor.h
+@@ -77,6 +77,8 @@ struct ExecutorOptions {
+     // How the sparse-attention layers store their paged KV: any storage kv_cache_append writes
+     // for two heads of 256.
+     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
++    // Keep each Gated DeltaNet layer's recurrent state in FP16 instead of FP32 (--gdn-state-fp16).
++    bool gdn_state_fp16 = false;
+     // Positions of each sparse-attention layer's KV a sequence keeps in device memory; 0 keeps
+     // all of them. Fewer than max_context streams those layers (ops/kv_stream.h): their paged KV
+     // lives in pinned host memory, and the device keeps that many positions' blocks (at least
+diff --git a/src/models/qwen4_exp/ngram_table.cpp b/src/models/qwen4_exp/ngram_table.cpp
+index 6e82b924..334496c4 100644
+--- a/src/models/qwen4_exp/ngram_table.cpp
++++ b/src/models/qwen4_exp/ngram_table.cpp
+@@ -960,6 +960,31 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
+         }
+     }
+     if (cache_) { admissions_.insert(admissions_.end(), misses_.begin(), misses_.end()); }
++    rows_.fetch_add(row_ids.size(), std::memory_order_relaxed);
++    resident_hits_.fetch_add(hits, std::memory_order_relaxed);
++    batch_ids_       = row_ids;
++    batch_out_       = out;
++    pending_         = true;
++    async_in_flight_ = false;
++    if (options_.io == NgramIo::Buffered && misses_.size() <= kInlineRows) {
++        // Rows the page cache holds are read here at once (even when io_uring is active): a decode
++        // pass's few dozen rows then need no hand-off to the worker thread or io_uring_enter.
++        std::size_t kept = 0;
++        for (const auto i : misses_) {
++            const std::uint64_t offset = row_ids[i] * rb;
++            const auto segment         = static_cast<std::size_t>(
++                std::upper_bound(starts_.begin(), starts_.end(), offset) - starts_.begin() - 1);
++            const auto& part           = layout_.segments[segment];
++            const std::uint64_t local  = offset - starts_[segment];
++            if (local + rb > part.bytes ||
++                !files_[segment]->read_resident(part.file_offset + local, out.data() + i * rb, rb)) {
++                misses_[kept++] = i;
++            }
++        }
++        misses_.resize(kept);
++    }
++    if (misses_.empty()) { return; }
++    async_in_flight_ = true;
+     if (queue_) {
+         reads_.clear();
+         for (const auto i : misses_) {
+@@ -981,29 +1006,6 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
+             }
+         }
+     }
+-    rows_.fetch_add(row_ids.size(), std::memory_order_relaxed);
+-    resident_hits_.fetch_add(hits, std::memory_order_relaxed);
+-    batch_ids_ = row_ids;
+-    batch_out_ = out;
+-    pending_   = true;
+-    if (!queue_ && options_.io == NgramIo::Buffered && misses_.size() <= kInlineRows) {
+-        // Rows the page cache holds are read here at once: a decode pass's few dozen rows then
+-        // need no hand-off to the threads, whose wake-ups would cost more than the reads.
+-        std::size_t kept = 0;
+-        for (const auto i : misses_) {
+-            const std::uint64_t offset = row_ids[i] * rb;
+-            const auto segment         = static_cast<std::size_t>(
+-                std::upper_bound(starts_.begin(), starts_.end(), offset) - starts_.begin() - 1);
+-            const auto& part           = layout_.segments[segment];
+-            const std::uint64_t local  = offset - starts_[segment];
+-            if (local + rb > part.bytes ||
+-                !files_[segment]->read_resident(part.file_offset + local, out.data() + i * rb, rb)) {
+-                misses_[kept++] = i;
+-            }
+-        }
+-        misses_.resize(kept);
+-    }
+-    if (misses_.empty()) { return; }
+     if (queue_) {
+         pool_->start(1, [this](std::size_t) { queue_->read(reads_); });
+         return;
+@@ -1024,7 +1026,8 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
+ 
+ void NgramTableReader::wait() {
+     if (!pending_) { return; }
+-    pending_ = false;
++    pending_         = false;
++    async_in_flight_ = false;
+     std::exception_ptr failure;
+     try {
+         pool_->finish();
+diff --git a/src/models/qwen4_exp/ngram_table.h b/src/models/qwen4_exp/ngram_table.h
+index 55e58e6c..9d03abd9 100644
+--- a/src/models/qwen4_exp/ngram_table.h
++++ b/src/models/qwen4_exp/ngram_table.h
+@@ -81,6 +81,8 @@ public:
+     // the caller until wait(), which also copies a row the batch repeats (options().dedupe). One
+     // batch at a time. A row id past the table throws std::out_of_range.
+     void submit(std::span<const std::uint64_t> row_ids, std::span<std::uint8_t> out);
++    // Whether the batch submit() started still has uncached rows queued on the I/O worker.
++    [[nodiscard]] bool async_in_flight() const noexcept { return async_in_flight_; }
+     // Waits for the batch submit() started, reading with the pool, and rethrows a failed read as
+     // std::runtime_error.
+     void wait();
+@@ -150,6 +152,7 @@ private:
+     std::span<std::uint8_t> batch_out_;
+     std::chrono::steady_clock::time_point batch_start_;
+     bool pending_ = false;
++    bool async_in_flight_ = false;
+ 
+     std::atomic<std::uint64_t> rows_{0}, resident_hits_{0}, batches_{0}, latency_ns_{0};
+     std::array<std::atomic<std::uint64_t>, NgramTableStats::kLatencyBuckets> histogram_{};
+diff --git a/src/ops/hyper_connection/hyper_connection.cu b/src/ops/hyper_connection/hyper_connection.cu
+index aa987970..bfce54c0 100644
+--- a/src/ops/hyper_connection/hyper_connection.cu
++++ b/src/ops/hyper_connection/hyper_connection.cu
+@@ -82,8 +82,19 @@ struct Geometry {
+     // 3090, and at hidden 2048 (65 CTAs for 260 rows, eight warps, not measured apart); two at
+     // hidden 5120, whose twenty warps' staged runs of four rows would pass the 48 KiB of static
+     // shared memory.
+-    static constexpr int kDownQ8Warps = kWidth / kQ8Values / 32;
+-    static constexpr int kDownQ8Rows  = Hidden <= 2560 ? 4 : 2;
++    static constexpr int kDownQ8Warps  = kWidth / kQ8Values / 32;
++    static constexpr int kDownQ8Rows   = Hidden <= 2560 ? 4 : 2;
++    static constexpr int kDownQ8Blocks = Lowrank / kDownQ8Rows;
++    // Across all kDownQ8Blocks CTAs (64 at hidden 2048, 80 at 2560, 320 at 5120 -- all exact
++    // multiples of 16 SMs), the four Q8_0 inject rows split evenly into kInjSlicesPerRow contiguous
++    // input slices per row so no lone tail CTA (64 + 1) trails behind the down wave.
++    static constexpr int kInjSlicesPerRow   = kDownQ8Blocks / kStreams;
++    static constexpr int kInjSliceInputs    = kWidth / kInjSlicesPerRow;
++    static constexpr int kInjSliceBytes     = (kInjSliceInputs / kQ8Values) * kQ8Bytes;
++    static constexpr int kInjSliceVectors   = kInjSliceBytes / 16;
++    static constexpr int kInjVectors        = kInjSliceInputs / 4;
++    static constexpr int kInjWarps          = kInjVectors / 32;
++    static constexpr int kInjPartialsPerRow = kInjSlicesPerRow * kInjWarps;
+     // The narrow up product: eight hidden indices per CTA, as hc_up_mix_kernel, a warp per stream
+     // staging its eight contiguous rows, four lanes per row.
+     static constexpr int kUpQ8Rows    = kUpRows;
+@@ -93,6 +104,10 @@ struct Geometry {
+     static_assert(kDownSlice % 256 == 0 && kUpVectors % kUpLanes == 0);
+     static_assert(Hidden % (kNormValues * 32) == 0 && kNormThreads <= 1024);
+     static_assert(kDownQ8Warps * 32 * kQ8Values == kWidth);
++    static_assert(Lowrank % kDownQ8Rows == 0 && kDownQ8Blocks % kStreams == 0);
++    static_assert(kWidth % kInjSlicesPerRow == 0 && kInjSliceInputs % 128 == 0);
++    static_assert(kInjSliceBytes % 16 == 0 && kInjSliceVectors <= kDownQ8Warps * 32);
++    static_assert(kInjWarps <= kDownQ8Warps && kDownQ8Blocks * kInjWarps == Lowrank);
+     static_assert(kUpQ8Bytes % 16 == 0 && Lowrank % (4 * kUpLanes) == 0);
+     static_assert(Hidden % kUpRows == 0 && Lowrank % kQ8Values == 0);
+ };
+@@ -331,7 +346,9 @@ __global__ void __launch_bounds__(kDownWarps * 32)
+ template <class G, int T>
+ __global__ void __launch_bounds__(kStreams * 32)
+     hc_up_mix_kernel(const float* __restrict__ normalized, const float* __restrict__ low,
+-                     const __nv_bfloat16* __restrict__ up, __nv_bfloat16* __restrict__ mixed) {
++                     const __nv_bfloat16* __restrict__ up,
++                     const float* __restrict__ inject_partials, float* __restrict__ inject_weights,
++                     __nv_bfloat16* __restrict__ mixed) {
+     constexpr int kVectors = G::kUpVectors / kUpLanes;
+     __shared__ float gated[kStreams][kUpRows][T];
+     __shared__ __align__(16) float staged[T][G::kLowrank];
+@@ -374,12 +391,30 @@ __global__ void __launch_bounds__(kStreams * 32)
+         }
+     }
+     __syncthreads();
+-    if (threadIdx.x >= kUpRows * T) { return; }
+-    const int row = threadIdx.x / T, j = threadIdx.x % T;
+-    float sum = 0.0f;
++    if (threadIdx.x < kUpRows * T) {
++        const int row = threadIdx.x / T, j = threadIdx.x % T;
++        float sum = 0.0f;
++#pragma unroll
++        for (int s = 0; s < kStreams; ++s) { sum += gated[s][row][j]; }
++        mixed[static_cast<std::int64_t>(j) * G::kHidden + d0 + row] =
++            __float2bfloat16_rn(sum / kStreams);
++    }
++    if (inject_partials != nullptr && blockIdx.x == 0) {
++        const float* row_partials = inject_partials + c * G::kInjPartialsPerRow;
++#pragma unroll
++        for (int j = 0; j < T; ++j) {
++            float v = 0.0f;
+ #pragma unroll
+-    for (int s = 0; s < kStreams; ++s) { sum += gated[s][row][j]; }
+-    mixed[static_cast<std::int64_t>(j) * G::kHidden + d0 + row] = __float2bfloat16_rn(sum / kStreams);
++            for (int i = lane; i < G::kInjPartialsPerRow; i += 32) {
++                v += row_partials[j * G::kLowrank + i];
++            }
++            v = warp_sum(v);
++            if (lane == 0) {
++                inject_weights[static_cast<std::int64_t>(j) * kStreams + c] =
++                    2.0f * sigmoid_f(v / kStreams);
++            }
++        }
++    }
+ }
+ 
+ // Two codes of a 16-bit word as floats: each two's-complement byte, biased by 128, becomes the low
+@@ -442,27 +477,38 @@ __device__ __forceinline__ void store_q8_run(const Q8Run& run, std::uint8_t* sta
+     }
+ }
+ 
+-// hc_down_narrow_kernel over Q8_0 rows, G::kDownQ8Rows of them a CTA: warp w stages run w (1,024
+-// inputs) of each, all loads before the first product; lane l then takes the run's 16-byte input
+-// vectors l, l + 32, ... (four values of block 4 m + l / 8 each), so a warp's activation loads are
+-// contiguous.
++// Keep narrow Q8_0 down launches at their full register-resident block count per SM (at hidden
++// 2048: 4 blocks / 64 regs for T <= 5, 3 blocks / 80 regs for T = 6..7, 2 blocks for T = 8).
+ template <class G, int T>
+-__global__ void __launch_bounds__(G::kDownQ8Warps * 32)
++inline constexpr int kDownQ8MinBlocks =
++    G::kDownQ8Warps == 8 ? (T <= 5 ? 4 : (T <= 7 ? 3 : 2))
++                         : (G::kDownQ8Warps == 10 ? (T <= 5 ? 3 : 2) : 2);
++
++// hc_down_narrow_kernel over Q8_0 down rows, G::kDownQ8Rows of them a CTA across exactly
++// G::kDownQ8Blocks CTAs (64 at hidden 2048, 80 at 2560, 320 at 5120). When Q8_0 inject rows join
++// the call, each CTA also prefetches and accumulates its 1 / kDownQ8Blocks slice of [inject], and
++// CTA 0 of hc_up_mix finishes the 4-row reduction into inject_weights.
++template <class G, int T>
++__global__ void __launch_bounds__(G::kDownQ8Warps * 32, kDownQ8MinBlocks<G, T>)
+     hc_down_narrow_q8_kernel(const float* __restrict__ normalized,
+                              const std::uint8_t* __restrict__ down,
+-                             const std::uint8_t* __restrict__ inject, int rows,
+-                             float* __restrict__ low, float* __restrict__ inject_weights) {
++                             const std::uint8_t* __restrict__ inject, float* __restrict__ low,
++                             float* __restrict__ inject_partials) {
+     __shared__ __align__(16) std::uint8_t staged[G::kDownQ8Warps][G::kDownQ8Rows][kQ8RunBytes];
++    __shared__ __align__(16) std::uint8_t staged_inj[G::kInjSliceBytes];
+     __shared__ float partial[G::kDownQ8Warps][G::kDownQ8Rows][T];
+-    const int row0 = static_cast<int>(blockIdx.x) * G::kDownQ8Rows;
++    const int b    = static_cast<int>(blockIdx.x);
++    const int row0 = b * G::kDownQ8Rows;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    if (inject != nullptr && static_cast<int>(threadIdx.x) < G::kInjSliceVectors) {
++        const auto* inj_src =
++            reinterpret_cast<const uint4*>(inject + std::int64_t(b) * G::kInjSliceBytes);
++        reinterpret_cast<uint4*>(staged_inj)[threadIdx.x] = __ldg(inj_src + threadIdx.x);
++    }
+     Q8Run runs[G::kDownQ8Rows];
+ #pragma unroll
+     for (int r = 0; r < G::kDownQ8Rows; ++r) {
+-        const int row = min(row0 + r, rows - 1);
+-        const std::uint8_t* base =
+-            row < G::kLowrank ? down + std::int64_t(row) * G::kDownQ8RowBytes
+-                           : inject + std::int64_t(row - G::kLowrank) * G::kDownQ8RowBytes;
++        const std::uint8_t* base = down + std::int64_t(row0 + r) * G::kDownQ8RowBytes;
+         runs[r] = load_q8_run(base + std::int64_t(warp) * kQ8RunBytes, lane);
+     }
+ #pragma unroll
+@@ -494,19 +540,27 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
+         }
+     }
+     __syncthreads();
+-    if (threadIdx.x >= G::kDownQ8Rows * T) { return; }
+-    const int r = threadIdx.x / T, t = threadIdx.x % T;
+-    const int row = row0 + r;
+-    if (row >= rows) { return; }
+-    float v = 0.0f;
++    if (threadIdx.x < G::kDownQ8Rows * T) {
++        const int r = threadIdx.x / T, t = threadIdx.x % T;
++        float v = 0.0f;
+ #pragma unroll
+-    for (int w = 0; w < G::kDownQ8Warps; ++w) { v += partial[w][r][t]; }
+-    v /= kStreams;
+-    if (row < G::kLowrank) {
+-        low[static_cast<std::int64_t>(t) * G::kLowrank + row] = v * sigmoid_f(v);
+-    } else {
+-        inject_weights[static_cast<std::int64_t>(t) * kStreams + row - G::kLowrank] =
+-            2.0f * sigmoid_f(v);
++        for (int w = 0; w < G::kDownQ8Warps; ++w) { v += partial[w][r][t]; }
++        v /= kStreams;
++        low[static_cast<std::int64_t>(t) * G::kLowrank + row0 + r] = v * sigmoid_f(v);
++    }
++    if (inject != nullptr && static_cast<int>(threadIdx.x) < G::kInjVectors) {
++        const int v     = static_cast<int>(threadIdx.x);
++        const int slice = b % G::kInjSlicesPerRow;
++        const float4 w  = decode_q8x4(staged_inj + (v >> 3) * kQ8Bytes, v & 7);
++        const float* xi = normalized + slice * G::kInjSliceInputs + 4 * v;
++        for (int j = 0; j < T; ++j) {
++            const float sum =
++                warp_sum(dot4(w, *reinterpret_cast<const float4*>(xi + std::int64_t(j) * G::kWidth),
++                              0.0f));
++            if (lane == 0) {
++                inject_partials[std::int64_t(j) * G::kLowrank + b * G::kInjWarps + warp] = sum;
++            }
++        }
+     }
+ }
+ 
+@@ -516,7 +570,9 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
+ template <class G, int T>
+ __global__ void __launch_bounds__(kStreams * 32)
+     hc_up_mix_q8_kernel(const float* __restrict__ normalized, const float* __restrict__ low,
+-                        const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ mixed) {
++                        const std::uint8_t* __restrict__ up,
++                        const float* __restrict__ inject_partials,
++                        float* __restrict__ inject_weights, __nv_bfloat16* __restrict__ mixed) {
+     constexpr int kLoads = (G::kUpQ8Vectors + 31) / 32;
+     __shared__ __align__(16) std::uint8_t staged_rows[kStreams][G::kUpQ8Bytes];
+     __shared__ __align__(16) float staged[T][G::kLowrank];
+@@ -563,12 +619,30 @@ __global__ void __launch_bounds__(kStreams * 32)
+         }
+     }
+     __syncthreads();
+-    if (threadIdx.x >= G::kUpQ8Rows * T) { return; }
+-    const int rr = threadIdx.x / T, j = threadIdx.x % T;
+-    float sum = 0.0f;
++    if (threadIdx.x < G::kUpQ8Rows * T) {
++        const int rr = threadIdx.x / T, j = threadIdx.x % T;
++        float sum = 0.0f;
+ #pragma unroll
+-    for (int s = 0; s < kStreams; ++s) { sum += gated[s][rr][j]; }
+-    mixed[static_cast<std::int64_t>(j) * G::kHidden + d0 + rr] = __float2bfloat16_rn(sum / kStreams);
++        for (int s = 0; s < kStreams; ++s) { sum += gated[s][rr][j]; }
++        mixed[static_cast<std::int64_t>(j) * G::kHidden + d0 + rr] =
++            __float2bfloat16_rn(sum / kStreams);
++    }
++    if (inject_partials != nullptr && blockIdx.x == 0) {
++        const float* row_partials = inject_partials + c * G::kInjPartialsPerRow;
++#pragma unroll
++        for (int j = 0; j < T; ++j) {
++            float v = 0.0f;
++#pragma unroll
++            for (int i = lane; i < G::kInjPartialsPerRow; i += 32) {
++                v += row_partials[j * G::kLowrank + i];
++            }
++            v = warp_sum(v);
++            if (lane == 0) {
++                inject_weights[static_cast<std::int64_t>(j) * kStreams + c] =
++                    2.0f * sigmoid_f(v / kStreams);
++            }
++        }
++    }
+ }
+ 
+ // The wide path's inject rows over Q8_0, kept in FP32 like hc_down_kernel's: CTA (c, chunk) takes
+@@ -654,6 +728,7 @@ struct NarrowRead {
+     bool down_q8; // down and inject
+     bool up_q8;
+     float* low;
++    float* inject_partials;
+     float* inject_out;
+     __nv_bfloat16* mixed;
+ };
+@@ -661,11 +736,12 @@ struct NarrowRead {
+ // The narrow read's two GEMVs for T tokens.
+ template <class G, int T>
+ void narrow_products(const NarrowRead& a, cudaStream_t stream) {
++    const float* partials = nullptr;
+     if (a.down_q8) {
+-        hc_down_narrow_q8_kernel<G, T>
+-            <<<div_up(a.rows, G::kDownQ8Rows), G::kDownQ8Warps * 32, 0, stream>>>(
++        partials = a.inject != nullptr ? a.inject_partials : nullptr;
++        hc_down_narrow_q8_kernel<G, T><<<G::kDownQ8Blocks, G::kDownQ8Warps * 32, 0, stream>>>(
+             a.normalized, static_cast<const std::uint8_t*>(a.down),
+-            static_cast<const std::uint8_t*>(a.inject), a.rows, a.low, a.inject_out);
++            static_cast<const std::uint8_t*>(a.inject), a.low, a.inject_partials);
+     } else {
+         hc_down_narrow_kernel<G, T><<<div_up(a.rows, kDownRows), kDownWarps * 32, 0, stream>>>(
+             a.normalized, static_cast<const __nv_bfloat16*>(a.down),
+@@ -674,10 +750,12 @@ void narrow_products(const NarrowRead& a, cudaStream_t stream) {
+     CUDA_CHECK(cudaGetLastError());
+     if (a.up_q8) {
+         hc_up_mix_q8_kernel<G, T><<<G::kHidden / G::kUpQ8Rows, kStreams * 32, 0, stream>>>(
+-            a.normalized, a.low, static_cast<const std::uint8_t*>(a.up), a.mixed);
++            a.normalized, a.low, static_cast<const std::uint8_t*>(a.up), partials, a.inject_out,
++            a.mixed);
+     } else {
+         hc_up_mix_kernel<G, T><<<G::kHidden / kUpRows, kStreams * 32, 0, stream>>>(
+-            a.normalized, a.low, static_cast<const __nv_bfloat16*>(a.up), a.mixed);
++            a.normalized, a.low, static_cast<const __nv_bfloat16*>(a.up), partials, a.inject_out,
++            a.mixed);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+@@ -886,6 +964,9 @@ template <class G> std::size_t read_workspace_bytes(std::int32_t tokens) {
+     (void)layout.alloc(DType::FP32, {G::kWidth, tokens});
+     (void)layout.alloc(DType::FP32, {G::kLowrank, tokens});
+     (void)layout.alloc(DType::FP32, {kStreams, tokens});
++    if (tokens <= kColumnChunk) {
++        (void)layout.alloc(DType::FP32, {G::kLowrank, tokens});
++    }
+     if (tokens > kColumnChunk) {
+         (void)layout.alloc(DType::BF16, {G::kWidth, tokens});
+         (void)layout.alloc(DType::BF16, {G::kLowrank, tokens});
+@@ -994,16 +1075,18 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
+         }
+         CUDA_CHECK(cudaGetLastError());
+     }
+-    const NarrowRead read{.normalized = normalized_p,
+-                          .down       = weights.down.data,
+-                          .inject     = joined ? weights.inject.data : nullptr,
+-                          .rows       = G::kLowrank + (joined ? kStreams : 0),
+-                          .up         = weights.up.data,
+-                          .down_q8    = q8(weights.down),
+-                          .up_q8      = q8(weights.up),
+-                          .low        = static_cast<float*>(low.data),
+-                          .inject_out = inject_out,
+-                          .mixed      = static_cast<__nv_bfloat16*>(mixed.data)};
++    Tensor inject_partials = workspace.alloc(DType::FP32, {G::kLowrank, tokens});
++    const NarrowRead read{.normalized      = normalized_p,
++                          .down            = weights.down.data,
++                          .inject          = joined ? weights.inject.data : nullptr,
++                          .rows            = G::kLowrank + (joined ? kStreams : 0),
++                          .up              = weights.up.data,
++                          .down_q8         = q8(weights.down),
++                          .up_q8           = q8(weights.up),
++                          .low             = static_cast<float*>(low.data),
++                          .inject_partials = static_cast<float*>(inject_partials.data),
++                          .inject_out      = inject_out,
++                          .mixed           = static_cast<__nv_bfloat16*>(mixed.data)};
+     switch (tokens) {
+     case 1: return narrow_products<G, 1>(read, stream);
+     case 2: return narrow_products<G, 2>(read, stream);
+diff --git a/src/ops/linear/gguf/ggml_bridge_vec.cuh b/src/ops/linear/gguf/ggml_bridge_vec.cuh
+index 8d46a132..c8f39f5a 100644
+--- a/src/ops/linear/gguf/ggml_bridge_vec.cuh
++++ b/src/ops/linear/gguf/ggml_bridge_vec.cuh
+@@ -17,6 +17,7 @@
+ #include "../../common/device_multiprocessors.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <string_view>
+ #include <type_traits>
+ 
+@@ -29,6 +30,12 @@ inline constexpr bool kVecStaticK =
+     type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XS ||
+     type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_K;
+ 
++// Dense GGUF types built for the static K of Qwen4-35B-A3B (2048 and 4096) at narrow decode and
++// speculative-verify widths (T <= 4; wider tail chunks keep KS = 0 to avoid unroll register bloat).
++template <ggml_type type>
++inline constexpr bool kVecStaticKDense =
++    type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0;
++
+ inline constexpr int kVecWarps = 4;
+ 
+ namespace vec {
+@@ -1052,6 +1059,8 @@ void launch(const VecArgs& args, cudaStream_t stream) {
+ // holds 248 registers a thread.
+ inline bool static_k(int k) {
+     switch (k) {
++    case 2048:
++    case 4096:
+     case 5120:
+     case 6144:
+     case 10240:
+@@ -1071,6 +1080,17 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
+         default: break;
+         }
+     }
++    if constexpr (kVecStaticKDense<type> && T <= 4) {
++        switch (static_k(args.k) ? args.k : 0) {
++        case 2048: return launch<type, T, Fused, 2048, Cooperative>(args, stream);
++        case 4096:
++            if constexpr (!Cooperative || T <= 3) {
++                return launch<type, T, Fused, 4096, Cooperative>(args, stream);
++            }
++            break;
++        default: break;
++        }
++    }
+     launch<type, T, Fused, 0, Cooperative>(args, stream);
+ }
+ 
+@@ -1138,9 +1158,28 @@ void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t str
+ // launches: products that share a launch ran faster than apart, and four rows a little slower than
+ // two (Qwen4-35B-A3B's automatic MTP, Q5_K q/k/v beside z: on an RTX 3090 grouped, on an RTX 5090
+ // grouped already). Every row's sum keeps its bits at any count.
++inline int vec_jobs_budget(int sm_count) {
++    static const int env_blocks_per_sm = [] {
++        if (const char* s = std::getenv("NINFER_VEC_JOBS_BLOCKS_PER_SM")) {
++            char* end        = nullptr;
++            const long value = std::strtol(s, &end, 10);
++            if (end != s && *end == '\0' && value >= 1 && value <= 1024) {
++                return static_cast<int>(value);
++            }
++        }
++        return 0;
++    }();
++    if (env_blocks_per_sm > 0) { return env_blocks_per_sm * sm_count; }
++    // Small-SM targets (Jetson Orin: 16 SMs) need at least 1,536 blocks (96 * 16, 12,288 rows at
++    // two rows/warp) so a layer's shared-input projections (GDN qkv + z, QSA q/g/k/v, PLE k + v)
++    // stay fused instead of splitting at 10 * 16 = 160 blocks.
++    if (sm_count <= 24) { return std::min(96 * sm_count, 2048); }
++    return kVecJobsBlocksPerSm * sm_count;
++}
++
+ template <ggml_type type, int T, int KS, bool Cooperative>
+ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
+-    const int budget = kVecJobsBlocksPerSm * device_facts().sm_count;
++    const int budget = vec_jobs_budget(device_facts().sm_count);
+     // The end of the launch from `begin` at `rows` rows a warp.
+     const auto group_end = [&](int begin, int rows) {
+         const int per_block = kVecWarps * rows;
+@@ -1148,7 +1187,7 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
+         int blocks          = (args.job[begin].rows + per_block - 1) / per_block;
+         while (end < args.count) {
+             const int more = (args.job[end].rows + per_block - 1) / per_block;
+-            if (blocks + more > budget) { break; }
++            if (std::int64_t(blocks) + more > budget) { break; }
+             blocks += more;
+             ++end;
+         }
+@@ -1196,6 +1235,17 @@ void jobs_k(const VecJobs& args, cudaStream_t stream) {
+         default: break;
+         }
+     }
++    if constexpr (kVecStaticKDense<type> && T <= 4) {
++        switch (static_k(args.job[0].k) ? args.job[0].k : 0) {
++        case 2048: return jobs_launch<type, T, 2048, Cooperative>(args, stream);
++        case 4096:
++            for (int i = 0; i < args.count; ++i) {
++                launch_k<type, T, false, Cooperative>(args.job[i], stream);
++            }
++            return;
++        default: break;
++        }
++    }
+     jobs_launch<type, T, 0, Cooperative>(args, stream);
+ }
+ 
+@@ -1869,6 +1919,17 @@ inline constexpr int kUpPasses      = 2;
+ inline constexpr int kUpRows        = kUpWarps * kUpPasses;
+ inline constexpr int kUpGroupBlocks = QK8_1 / kUpRows;
+ 
++// Resident blocks the up kernel asks of ptxas. Narrow calls (T <= 2: one decode or MTP token, a
++// verification of two) may ask for more: on a 16-SM Orin (sm_87) more warps a multiprocessor keep
++// more weight loads in flight against LPDDR5 latency. With nvcc 12.2 for sm_87, 6 fits T = 1 and 2
++// in 80 registers without spills (T = 4 would spill, so it keeps 4). The default keeps every
++// build's code as before; -DNINFER_MOE_UP_NARROW_MIN_BLOCKS=6 is the experiment.
++#ifndef NINFER_MOE_UP_NARROW_MIN_BLOCKS
++#    define NINFER_MOE_UP_NARROW_MIN_BLOCKS 4
++#endif
++template <int T>
++inline constexpr int kUpMinBlocks = T <= 2 ? NINFER_MOE_UP_NARROW_MIN_BLOCKS : 4;
++
+ // Block (x, y) takes rows [8 x, 8 x + 8) of slot y's gate and up, warp w rows 4 pass + w;
+ // every pass's rows and every slice are unrolled with unconditional loads, so a lane's weight
+ // loads are all issued before its products. Lane l accumulates slices l, l + 32, ... in that
+@@ -1876,7 +1937,7 @@ inline constexpr int kUpGroupBlocks = QK8_1 / kUpRows;
+ // middles the last of a group's four blocks to finish then quantizes the group's 32 values of
+ // every pair (one warp per pair, quantize_vector_kernel's arithmetic).
+ template <ggml_type type, int T, bool Cooperative, int K>
+-__launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
++__launch_bounds__(kUpWarps * 32, kUpMinBlocks<T>) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
+     ninfer::pdl::arch_enter();
+     using D                   = Decoder<type>;
+     constexpr int kTable      = D::kTableWords > 0 ? D::kTableWords : 4;
+@@ -2100,7 +2161,7 @@ inline constexpr int kDownHalves = Slices <= 16 ? 2 : 1;
+ // slot y's down rows; every pass and slice is unrolled with unconditional loads as in
+ // moe_decode_up, and a lane's two rows share each input load.
+ template <ggml_type type, int T, int W, int Passes>
+-__launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
++__device__ __forceinline__ void moe_decode_down_body(MoeDecodeDownArgs p) {
+     ninfer::pdl::arch_enter();
+     using D                 = Decoder<type>;
+     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
+@@ -2275,6 +2336,23 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
+     if (threadIdx.x == 0) { *p.counter = 0; }
+ }
+ 
++template <ggml_type type, int T, int W, int Passes>
++__launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
++    moe_decode_down_body<type, T, W, Passes>(p);
++}
++
++// The same rows at a verification of two (T == 2) with N resident blocks asked of ptxas
++// (-DNINFER_MOE_DOWN_NARROW_MIN_BLOCKS=N, the Orin experiment beside the up kernel's): unset, the
++// launch keeps moe_decode_down_kernel, where Q4_K at T = 2 takes 128 registers, four blocks an SM
++// on sm_87; with nvcc 12.2, 5 fits it in 96 registers without spills.
++#if defined(NINFER_MOE_DOWN_NARROW_MIN_BLOCKS) && NINFER_MOE_DOWN_NARROW_MIN_BLOCKS > 0
++template <ggml_type type, int T, int W, int Passes>
++__launch_bounds__(kVecWarps * 32, NINFER_MOE_DOWN_NARROW_MIN_BLOCKS) __global__
++void moe_decode_down_narrow_kernel(MoeDecodeDownArgs p) {
++    moe_decode_down_body<type, T, W, Passes>(p);
++}
++#endif
++
+ // The prepared down product of one token, row-major: block x takes rows [16 x, 16 x + 16) of
+ // every slot's expert, warp w rows 16 x + 2 w and the next (a lane both, or with half warps one
+ // each). A row's weighted products of all the call's pairs are summed in fixed point in registers
+@@ -2440,6 +2518,14 @@ void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
+     }
+     const int per_block = 2 * kDownHalves<W / 32> * kVecWarps * kDecodeRowPasses;
+     const int groups    = (args.rows + per_block - 1) / per_block;
++#if defined(NINFER_MOE_DOWN_NARROW_MIN_BLOCKS) && NINFER_MOE_DOWN_NARROW_MIN_BLOCKS > 0
++    if constexpr (T == 2) {
++        ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kVecWarps * 32, 0, stream,
++                                 moe_decode_down_narrow_kernel<type, T, W, kDecodeRowPasses>, args);
++        check(cudaGetLastError(), "moe decode down launch");
++        return;
++    }
++#endif
+     ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kVecWarps * 32, 0, stream,
+                              moe_decode_down_kernel<type, T, W, kDecodeRowPasses>, args);
+     check(cudaGetLastError(), "moe decode down launch");
 diff --git a/src/ops/linear/nvfp4/nvfp4_codec.cuh b/src/ops/linear/nvfp4/nvfp4_codec.cuh
 index b24f0b58..b31cf5f8 100644
 --- a/src/ops/linear/nvfp4/nvfp4_codec.cuh
@@ -516,3 +1232,15 @@ index 79ae2f08..35d265ad 100644
  #include <cuda_fp8.h>
  
  #include <cstdint>
+diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_exp_core.cpp
+index 5c987234..a04dfc6d 100644
+--- a/src/runtime/engine/qwen4_exp_core.cpp
++++ b/src/runtime/engine/qwen4_exp_core.cpp
+@@ -449,6 +449,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
+     executor.hybrid_experts = options.hybrid_experts;
+     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
+     executor.kv_cache                 = options.kv_cache;
++    executor.gdn_state_fp16           = options.gdn_state_fp16;
+     // Host and disk experts trade device KV for expert slots by default; device experts stream it
+     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
+     // positions with the MTP block, which keeping them resident does not fit).

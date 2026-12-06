@@ -1,0 +1,109 @@
+diff --git a/src/ops/linear/gguf/ggml_bridge_vec.cuh b/src/ops/linear/gguf/ggml_bridge_vec.cuh
+index 8d46a13..00789e2 100644
+--- a/src/ops/linear/gguf/ggml_bridge_vec.cuh
++++ b/src/ops/linear/gguf/ggml_bridge_vec.cuh
+@@ -17,6 +17,7 @@
+ #include "../../common/device_multiprocessors.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <string_view>
+ #include <type_traits>
+ 
+@@ -29,6 +30,12 @@ inline constexpr bool kVecStaticK =
+     type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XS ||
+     type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_K;
+ 
++// Dense GGUF types built for the static K of Qwen4-35B-A3B (2048 and 4096) at narrow decode and
++// speculative-verify widths (T <= 4; wider tail chunks keep KS = 0 to avoid unroll register bloat).
++template <ggml_type type>
++inline constexpr bool kVecStaticKDense =
++    type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0;
++
+ inline constexpr int kVecWarps = 4;
+ 
+ namespace vec {
+@@ -1052,6 +1059,8 @@ void launch(const VecArgs& args, cudaStream_t stream) {
+ // holds 248 registers a thread.
+ inline bool static_k(int k) {
+     switch (k) {
++    case 2048:
++    case 4096:
+     case 5120:
+     case 6144:
+     case 10240:
+@@ -1071,6 +1080,17 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
+         default: break;
+         }
+     }
++    if constexpr (kVecStaticKDense<type> && T <= 4) {
++        switch (static_k(args.k) ? args.k : 0) {
++        case 2048: return launch<type, T, Fused, 2048, Cooperative>(args, stream);
++        case 4096:
++            if constexpr (!Cooperative || T <= 3) {
++                return launch<type, T, Fused, 4096, Cooperative>(args, stream);
++            }
++            break;
++        default: break;
++        }
++    }
+     launch<type, T, Fused, 0, Cooperative>(args, stream);
+ }
+ 
+@@ -1138,9 +1158,28 @@ void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t str
+ // launches: products that share a launch ran faster than apart, and four rows a little slower than
+ // two (Qwen4-35B-A3B's automatic MTP, Q5_K q/k/v beside z: on an RTX 3090 grouped, on an RTX 5090
+ // grouped already). Every row's sum keeps its bits at any count.
++inline int vec_jobs_budget(int sm_count) {
++    static const int env_blocks_per_sm = [] {
++        if (const char* s = std::getenv("NINFER_VEC_JOBS_BLOCKS_PER_SM")) {
++            char* end        = nullptr;
++            const long value = std::strtol(s, &end, 10);
++            if (end != s && *end == '\0' && value >= 1 && value <= 1024) {
++                return static_cast<int>(value);
++            }
++        }
++        return 0;
++    }();
++    if (env_blocks_per_sm > 0) { return env_blocks_per_sm * sm_count; }
++    // Small-SM targets (Jetson Orin: 16 SMs) need at least 1,536 blocks (96 * 16, 12,288 rows at
++    // two rows/warp) so a layer's shared-input projections (GDN qkv + z, QSA q/g/k/v, PLE k + v)
++    // stay fused instead of splitting at 10 * 16 = 160 blocks.
++    if (sm_count <= 24) { return std::min(96 * sm_count, 2048); }
++    return kVecJobsBlocksPerSm * sm_count;
++}
++
+ template <ggml_type type, int T, int KS, bool Cooperative>
+ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
+-    const int budget = kVecJobsBlocksPerSm * device_facts().sm_count;
++    const int budget = vec_jobs_budget(device_facts().sm_count);
+     // The end of the launch from `begin` at `rows` rows a warp.
+     const auto group_end = [&](int begin, int rows) {
+         const int per_block = kVecWarps * rows;
+@@ -1148,7 +1187,7 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
+         int blocks          = (args.job[begin].rows + per_block - 1) / per_block;
+         while (end < args.count) {
+             const int more = (args.job[end].rows + per_block - 1) / per_block;
+-            if (blocks + more > budget) { break; }
++            if (std::int64_t(blocks) + more > budget) { break; }
+             blocks += more;
+             ++end;
+         }
+@@ -1196,6 +1235,17 @@ void jobs_k(const VecJobs& args, cudaStream_t stream) {
+         default: break;
+         }
+     }
++    if constexpr (kVecStaticKDense<type> && T <= 4) {
++        switch (static_k(args.job[0].k) ? args.job[0].k : 0) {
++        case 2048: return jobs_launch<type, T, 2048, Cooperative>(args, stream);
++        case 4096:
++            for (int i = 0; i < args.count; ++i) {
++                launch_k<type, T, false, Cooperative>(args.job[i], stream);
++            }
++            return;
++        default: break;
++        }
++    }
+     jobs_launch<type, T, 0, Cooperative>(args, stream);
+ }
+ 
