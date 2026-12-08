@@ -1,6 +1,7 @@
 # Build outputs and caches
 work/
 build/
+out/
 ninfer-orin-sm87-cuda122/
 *.tar.gz
 *.tar.gz.sha256

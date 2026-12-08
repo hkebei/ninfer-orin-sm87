@@ -1,16 +1,17 @@
-# Example systemd service unit for NInfer v3 on NVIDIA Orin (32 GB unified memory).
-# Profile: M3 Lossless (256K rk4v4 + GDN FP32 lossless + c1024 + GPU Vision + MTP d1 + lookup-ngram)
-# Optional: add `--gdn-state-fp16` below for ~+1.4 tok/s and ~+87 MiB extra headroom if desired.
+# Example systemd service unit for NInfer v3 S6 (`v6-s6-hybrid`) on NVIDIA Orin (32 GB unified memory).
+# Profile: S6 Hybrid Lossless (256K rk4v4 + GDN FP32 lossless + c1024 + GPU Vision + MTP/DFlash2 hybrid d4 + adaptive-mtp + lookup-ngram 8/3 + disk PLE)
 #
 # Install:
-#   1. Extract the release tarball to /opt/ninfer-orin (or adjust paths below)
-#   2. Copy deploy/nvmap-preflight.sh to /opt/ninfer-orin/nvmap-preflight.sh && chmod +x
-#   3. Update model & ngram-table paths in ExecStart
-#   4. sudo cp deploy/ninfer-serve.service /etc/systemd/system/ninfer-serve.service
-#   5. sudo systemctl daemon-reload && sudo systemctl enable --now ninfer-serve
+#   1. Extract the release tarball to /var/lib/llm/ninfer-v3 (or adjust paths below, e.g. /opt/ninfer-orin)
+#   2. Copy deploy/nvmap-preflight.sh to /var/lib/llm/ninfer-v3/nvmap-preflight.sh && chmod +x
+#   3. Ensure Tegra-native CUDA 12.2 runtime libs (libcudart.so.12 / libcublas.so.12 / libcublasLt.so.12) are in lib/
+#   4. Update model & ngram-table paths in ExecStart (requires an artifact containing MTP + DFlash2 + proposal/head)
+#   5. sudo cp deploy/ninfer-serve.service /etc/systemd/system/ninfer-serve.service
+#      (or use deploy/ninfer-serve.override.conf as /etc/systemd/system/ninfer-serve.service.d/override.conf)
+#   6. sudo systemctl daemon-reload && sudo systemctl enable --now ninfer-serve
 
 [Unit]
-Description=NInfer v3 Inference Server for NVIDIA Orin sm_87 (Qwen4-35B-A3B 256K rk4v4 + Vision + MTP d1)
+Description=NInfer v3 Inference Server for NVIDIA Orin sm_87 (Qwen4-35B-A3B S6 Hybrid d4 + 256K rk4v4 + Vision)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=60
@@ -19,25 +20,27 @@ StartLimitBurst=5
 [Service]
 Type=simple
 Environment="CUDA_MODULE_LOADING=LAZY"
-Environment="NINFER_DEVICE_PROFILES=/opt/ninfer-orin/device-profiles-orin-16sm.json"
-WorkingDirectory=/opt/ninfer-orin
-ExecStartPre=+/bin/mkdir -p /opt/ninfer-orin/logs
-ExecStartPre=+/opt/ninfer-orin/nvmap-preflight.sh 26 --no-kill
-ExecStart=/opt/ninfer-orin/bin/ninfer-serve \
-  /path/to/models/Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer \
+Environment="NINFER_DEVICE_SPAN_CHUNKS=4"
+Environment="NINFER_MAX_LOGIT_ROWS=64"
+Environment="NINFER_DEVICE_PROFILES=/var/lib/llm/ninfer-v3/device-profiles-s6.json"
+WorkingDirectory=/var/lib/llm/ninfer-v3
+ExecStartPre=+/bin/mkdir -p /var/lib/llm/ninfer-v3/logs
+ExecStartPre=+/var/lib/llm/ninfer-v3/nvmap-preflight.sh 26 --no-kill
+ExecStart=/var/lib/llm/ninfer-v3/bin/ninfer-serve \
+  /path/to/models/Qwen4-35B-A3B-UD-IQ4_XS-dflash2-ninfer-v3-prop65k.ninfer \
   --ngram-table /path/to/models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer \
   --host 0.0.0.0 --port 8080 \
   --model-id qwen4-35b-a3b \
   --max-concurrency 1 --expert-residency device \
   --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
   --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
-  --spec mtp --draft-tokens 1 \
+  --spec hybrid --draft-tokens 4 --adaptive-mtp \
   --lookup-ngram 8 --lookup-draft-tokens 3 \
   --vision --cors \
   --host-cache-mib 0 \
   --ngram-residency disk --ngram-io buffered \
   --response-store-max-mib 16 --media-cache-mib 64 \
-  --request-log-jsonl /opt/ninfer-orin/logs/ninfer_requests.jsonl \
+  --request-log-jsonl /var/lib/llm/ninfer-v3/logs/ninfer_requests.jsonl \
   --request-log-max-mib 16 --request-log-keep 2 \
   --log-stats-interval-ms 5000
 Restart=on-failure

@@ -1,13 +1,40 @@
-# ninfer-orin-sm87: NInfer v3 (`Qwen4-35B-A3B`) Port & MTP Fix for NVIDIA Orin
+# ninfer-orin-sm87: NInfer v3 (`Qwen4-35B-A3B`) Port, S1–S6 Kernels & Hybrid Speculative Decoding for NVIDIA Orin
 
-将上游 [`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all)（NInfer v3）完整移植至 **NVIDIA Orin (`Tegra234 / sm_87`)**，并根治 Tegra 平台上 **MTP 投机解码 160 ms/轮同步点卡顿**、**CUDA 12.1 启动期 EAGER Fatbin OOM**、**SBSA cuBLAS 初始化失败** 与 **`nvmap` 页池滞留** 等核心问题。
+将上游 [`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all)（NInfer v3，当前已同步至 `2026-12-07.9` / `b6d5ef5d`）完整移植并深度优化至 **NVIDIA Orin (`Tegra234 / sm_87`)**。
 
-在 32 GB 统一内存（可用约 28.7 GiB，0 swap）的 16-SM Orin 上，**单机满血运行 `Qwen/Qwen4-35B-A3B`（UD-IQ4_XS 文本 + BF16 Vision 视觉塔 + MTP 投机解码 + 10.73 GiB 磁盘 n-gram 表 + 256K 上下文）**，在冷启动、长文预填充、视觉编码、长文解码、KV 精度与内存余量 **6 个核心维度全面超越 `llama.cpp` 基线**：
+在 32 GB 统一内存（可用约 28.7 GiB，0 swap）的 16-SM Orin 上，**单机满血纯无损运行 `Qwen4-35B-A3B`（UD-IQ4_XS 文本 + BF16 Vision + MTP + DFlash2 `--spec hybrid` + 10.73 GiB 磁盘 n-gram 表 + 256K `rk4v4` KV + GDN FP32）**，相比 S0 基线与 `llama.cpp` 实现全面突破：
 
-- **解码吞吐**：长文后生成 **`65.9–69.25 tok/s`**，代码 **`63.4 tok/s`**，512 高思考 **`58.1–58.6 tok/s`**（单轮 **`29.01 ms`**），改代码/文档复述 **`85.5 tok/s`**（相对 `llama.cpp` MTP2 领先 **`+40%~100%+`**，相对初版 `ninfer-v3` 提速 **`+16%~25%`**）
-- **长文预填充**：10.5K / 16.9K 实测 **`933 / 920 tok/s`**（开启 75 键 GGUF 校准 + `carbon_01`，领先 `llama.cpp` **`+29%`**）
-- **视觉编码**：1024×1024 图像 **`652.4 tok/s`**（视觉塔耗时 `0.355s`，达 `llama.cpp` 的 **`3.4×`**）
-- **内存余量**：256K `rk4v4` + 纯无损 GDN FP32 + Vision + MTP + `lookup-ngram` + `prop65k` 常驻余量 **`1,119–1,149 MiB`**（可选加 `--gdn-state-fp16` 压测最低余量 **`1,207 MiB`**，为 `llama.cpp` 256K 档的 **`3×+`**）
+- **5 题综合解码吞吐（`4,016` tokens，256K `rk4v4` + GDN FP32 + Vision）**：S0 基线 **`66.24 tok/s`** → S5 `d=1` **`71.72 tok/s`** → S4+S5 `adapt` **`72.40 tok/s`** → **S6 `--spec hybrid -d 4`** **`75.70 tok/s`**（SC117 `2026-12-07` 新 MTP 为 **`75.48 tok/s`**，总提速 **`+13.9% ~ +14.3%`**）
+- **单场景峰值加速（12-07 新 MTP vs S0）**：`code` **`74.78 tok/s`（`+19.5%`**）、`math` **`86.01 tok/s`（`+27.0%`**）、`copy_edit` **`104.56 tok/s`（`+20.6%`**）、`json` **`58.95 tok/s`（`+3.4%`**），中文对话自动止损回落 MTP `d=1` 避免纯 DFlash2 掉速崩跌
+- **100% 数学无损验证**：全部 15/15 组请求首 256 token 文本/ID 及全文 SHA256 与 S0 金标准 **100% 位级一致**；PPL 金标准回归 `en = 7.976301`、`zh = 11.609790`、`overall = 9.732213`（偏差 **`0.000000`**）
+- **统一内存余量**：S6 `--spec hybrid -d 4` 生产稳态可用内存 **`~2.35 GiB`（`2,343 MiB`）**，压测全程最低 **`2,322 MiB`**（12-07 新 MTP）/ **`2,309 MiB`**（旧 MTP），Swap = `0 MiB`
+
+---
+
+## 最新版本：`v6-s6-hybrid` 核心更新（S1–S6 累积优化）
+
+基于上游 [`iamwavecut/ninfer-all@b6d5ef5d8b90d96560b504bfa5b7096215dcc231`](https://github.com/iamwavecut/ninfer-all/commit/b6d5ef5d8b90d96560b504bfa5b7096215dcc231)（tag `2026-12-07.9`）的单一全量补丁 [`patches/s6-orin-sm87.patch`](patches/s6-orin-sm87.patch)：
+
+1. **S1（上游 `2026-12-07.9` 对齐与 `#690 follow` 早期唤醒）**：
+   - Rebase 至 `2026-12-07.9`（合入 `#681` 权重预读、`#690` drafted rounds 缩短与 512 环、`#691`/`#699`）；
+   - 保留 Orin 专属 `NgramDraftPrefetch` 屏蔽（补丁 02）与纯主机侧 `hint_next()` + `#690 follow()` 早期通知（补丁 03）；
+   - 加入 Orin 统一内存护栏（`NINFER_DEVICE_SPAN_CHUNKS=4`、`NINFER_MAX_LOGIT_ROWS=64`、跳过单轮 verify graph）。
+2. **S2（GDN 延迟折叠与 QSA / HC / Q4_K 内核提速）**：
+   - 将 GDN recurrent fold 延迟融合进下一轮 verify record 内核（`B4`）；
+   - 新增逐位无损的多列共享扫描 QSA indexer 评分核（`D1`）；
+   - 新增原生 `Q6_K` 超连接 `hc_up` 核与 GGUF 转换保真（`A2`），并为 `Q4_K` 稠密/proposal 头启用 `K=2048/4096` 静态展开（`A5`）。
+3. **S4（削平 `w=2→3` / `w=4→5` 双断崖与修复 `--adaptive-mtp`）**：
+   - 彻底削平 Orin `sm_87` MoE 解码在验证宽度 `w=2→3`（跳涨从 `+10.07 ms` 压至 `+4.75 ms`）与 `w=4→5`（从 `+12.44 ms` 压至 `+6.23 ms`）的双重占用率/溢出悬崖，`w=8` 验证吞吐升至 **`130.7 tok/s`**（S0 `102.9 tok/s`，**`+27.0%`**）；
+   - `hc_up_mix_q8_kernel` 权重改走 SMEM 解码，每线程减压 64 寄存器；
+   - 修复 `--adaptive-mtp` 跳过 `d=2` 的代价非单调缺陷，补全 `d=1/2/3` 平滑过渡与随机滞回控制，并加入宽验证图内存护栏。
+4. **S5（16B SoA 重排、`sm_87` `cp.async` 双缓冲 GEMV 与 4 组层内算子融合）**：
+   - 加载期原地 16 字节对齐 SoA 重排 `Q8_0`/`Q6_K` 稠密投影权重（`S5-1`）；
+   - 为 `Q5_K`/`Q8_0`/`Q6_K`（`T=1..4`）实现 Ampere `sm_87` 专属 `cp.async` 两级跨行流水线 GEMV（`NINFER_VEC_CP_ASYNC=1`，`S5-2`）；
+   - 4 组层内融合（`S5-3A/B/C/D`）：`rmsnorm + q8_1`、`sparse_attention merge + sigmoid_mul + q8_1`、`hyper_connection up_mix + q8_1`、`hc_down + MoE decode prep/zero`。
+5. **S6（`--spec hybrid` MTP+DFlash2 常驻自适应切换 & 共享 `proposal/head` 修复）**：
+   - 实现 MTP + DFlash2 双草稿器常驻内存的在线分段自适应切换（`S6-1` / `S6-1b`）：零税率复用 tap 特征、延迟批处理 catch-up、无偏探针 + 速度/熵退避分离，在代码/数学长串中自动切入 DFlash2 `d=4` 爆发加速，在中文/低确定性段落毫秒级止损回退 MTP `d=1`；
+   - **S6-1c 修复**：当工件同时含 `mtp`、`dflash2` 与 `proposal/head`（`prop65k`）时，`src/models/qwen4_exp/model.cpp` 改为单次绑定 `proposal/head`（`{"mtp/final_hidden", "dflash2/final_hidden"}`）并共享同一组权重，彻底解决 `--spec hybrid` 启动报 `proposal/head: duplicate model parameter declaration` 的问题。
+   - **75 键 Orin `sm_87` 安全校准档**：新增 [`profiles/device-profiles-s6.json`](profiles/device-profiles-s6.json)（`route_catalog=ed67ff640d9311bb`），绕过上游 `ninfer-calibrate` 跑 `mxfp4` 越界崩溃问题。
 
 ---
 
@@ -19,74 +46,30 @@
 | 内存 | 32 GB 统一内存（实测可用 ~28.7 GiB，0 swap） |
 | 系统与驱动 | Linux `5.15.116-rt-tegra`（aarch64），glibc 2.31，系统驱动 CUDA 12.1 (`12010`) |
 | 编译工具链 | 原生 ARM64 `nvidia/cuda:12.2.2-devel-ubuntu20.04`（nvcc 12.2.140 + g++-12，静态链接 `libstdc++`） |
-| 运行时库 | Tegra 原生 CUDA 12.2 用户态库（`libcudart.so.12.2.140` / `libcublas*.so.12.2.5.6`）+ 系统 `libcuda.so.1` |
-| 模型与特性 | `Qwen/Qwen4-35B-A3B`（UD-IQ4_XS `.ninfer` v3 + BF16 Vision + MTP + 磁盘驻留 IQ4_NL n-gram 表） |
+| `ninfer-multicall.s6` 校验 | `269,719,528 B`，`638/638 sm_87` SASS，`0 PTX`，静态 `libstdc++`，`GLIBC <= 2.30`，SHA256 `91402edca9f4881d7044758f93d537f61bb8e2f0c377153a555f8b6abd2901f6` |
+| 模型与特性 | `Qwen4-35B-A3B`（UD-IQ4_XS `.ninfer` v3 + BF16 Vision + MTP + DFlash2 + `prop65k` + 磁盘驻留 IQ4_NL n-gram 表） |
 
 ---
 
-## 核心实测对比 / Benchmark Summary
+## 核心实测对比 / Orin P3663 Benchmark Summary
 
-> 全部实测数据取自服务端 `request_log.jsonl` 精确字段，0% 前缀缓存命中（`prefix_cache_hit_tokens = 0`），10.5K / 16.9K 长文大海捞针召回率 100%，1024×1024 图像识别准确率 100%。完整消融矩阵见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
+> 统一测试口径：256K `rk4v4` KV + GDN FP32（纯无损）+ GPU Vision + 磁盘 PLE（`--ngram-io buffered`），服务端 `temperature=0`、`seed=42`、`reasoning_effort="none"`、`prefix_cache_hit_tokens=0`。完整消融矩阵（含 `R(w)` 曲线、`cp.async` A/B、PPL 与老版 `v5-tier3` 长上下文数据）见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
 
-| 对比维度 | `llama.cpp` 基线<br>(256K `q4_0` + Vis + MTP2) | `ninfer-v3` 无 MTP<br>(`S11`: 256K `int8` c1024) | **`ninfer-v3` MTP 修复 (`M3`)**<br>**256K `rk4v4` c1024 + MTP `d1`** | **`ninfer-v3` MTP 修复 (`M1b`)**<br>**256K `int8` c512 + `d1 --full-draft-head`** | **`ninfer-v3` MTP 修复 (`M4`)**<br>**128K `int8` c1024 + MTP `d1`** |
-|---|---|---|---|---|---|
-| 冷启动加载 | `51–53s` | `47.6s` | **`47.2s`** | **`47.2s`** | **`47.2s`** |
-| 10.5K 预填充 | `722.9–724.5 t/s` | **`884.5–885.9 t/s`** | **`813.8–815.0 t/s`** (+12.5%) | `778.2–779.6 t/s` (+7.6%) | `822.9–824.0 t/s` |
-| 16.9K 预填充 | `709–715 t/s` | **`895.0 t/s`** | **`814.4 t/s`** (+14.4%) | `783.7 t/s` (+10.1%) | `823.8 t/s` |
-| 1024×1024 视觉 | `191.6 t/s` | **`701.5 t/s`** (`0.353s`) | **`652.4 t/s`** (`0.355s`, **3.4×**) | `648.5 t/s` (`0.355s`) | `654.9 t/s` (`0.354s`) |
-| 512 思考解码 | `41.5–45.2 t/s` | `40.98 t/s` | **`50.35 t/s`** (+11%~21%) | `48.96 t/s` | `50.19 t/s` |
-| 长文后解码 | `41.5–45.2 t/s` | `41.2–42.4 t/s` | **`52.6–56.3 t/s`** (+16%~25%) | `51.8–54.5 t/s` | `53.0–54.9 t/s` |
-| KV 缓存精度 | `q4_0` (4-bit) | **`int8`** (8-bit) | **`rk4v4`** (旋转 4-bit) | **`int8`** (8-bit) | **`int8`** (8-bit) |
-| 压测最低余量 | `190–418 MiB`（紧） | `1,071 MiB` | **`1,130 MiB`** (**2.7×**) | `796 MiB`（闲置 `856`） | **`1,403 MiB`** |
+| 评测题 (Prompt/Gen) | S0 (`v6 d1`) | S5 (`d=1 + lk3`) | S4+S5 (`adapt d3`) | 纯 `dflash2 d4` | **S6 `hybrid d4` (旧 MTP)** | **S6 `hybrid d4` (12-07 新 MTP)** | 12-07 新 MTP vs S0 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `code` (225/800) | `62.60 t/s` | `65.39 t/s` | `67.49 t/s` | `69.36 t/s` | **`73.68 t/s`** | **`74.78 t/s`** | **`+19.5%`** |
+| `json` (283/640) | `57.02 t/s` | `60.57 t/s` | `59.80 t/s` | `45.68 t/s`（回退） | **`59.02 t/s`** | **`58.95 t/s`** | **`+3.4%`** |
+| `math` (285/1024) | `67.74 t/s` | `72.48 t/s` | `74.58 t/s` | `86.56 t/s` | **`85.67 t/s`** | **`86.01 t/s`** | **`+27.0%`** |
+| `zh` (206/528) | `54.44 t/s` | `57.33 t/s` | `56.27 t/s` | `35.64 t/s`（回退） | **`55.05 t/s`** | **`53.05 t/s`** | `-2.6%` |
+| `copy_edit` (1263/1024) | `86.70 t/s` | `103.90 t/s` | `104.48 t/s` | `105.57 t/s` | **`104.47 t/s`** | **`104.56 t/s`** | **`+20.6%`** |
+| **5 题合计 (4,016 tok)** | `60.629 s` (`66.24`) | `55.992 s` (`71.72`) | `55.472 s` (`72.40`) | `61.891 s` (`64.89`) | **`53.049 s` (`75.70`)** | **`53.206 s` (`75.48`)** | **`+13.9%` / `+14.3%`** |
+| 最低 `MemAvailable` | `2,455 MiB` | `3,234 MiB` | `3,254 MiB` | `3,079 MiB` | **`2,309 MiB`** | **`2,322 MiB`**（稳态 `2,343`） | 远超 1,200 MiB 红线 |
+| SHA256 一致性 / PPL | 金标准 | `5/5` 一致 / Δ=`0.000000` | `5/5` 一致 | `5/5` 一致 | `5/5` 一致 | `5/5` 一致 | **100% 逐位无损** |
 
----
-
-## 五大 Orin 专属深坑与根治方案 / Five Orin-Specific Pitfalls & Fixes
-
-### 1. `CUDA_MODULE_LOADING=LAZY`：根治 CUDA 12.1 启动期 OOM（立省 `+6.51 GiB`）
-
-- **现象与根因**：`ninfer-multicall` 二进制高达 **568 MiB**（含 752 个压缩 `sm_87` cubin）。CUDA 12.1 驱动默认采用 **`EAGER`** 急加载，启动瞬间全量解压全部 fatbin 并映射进主机堆与设备内存，实测 `/proc/<pid>/smaps` 仅启动即吃掉 **`5,224 MiB` `RssAnon`**（`[heap]` 3.03 GiB + 匿名 mmap 1.95 GiB）外加 **`2.01 GiB` `/dmabuf`**，导致 8K 上下文就绪后只剩 `178.1 MiB`，任何 64K/128K/Vision 配置必 OOM。
-- **根治方案**：启动环境变量显式传入 **`CUDA_MODULE_LOADING=LAZY`**（同时务必传 `--host-cache-mib 0` 关闭默认 `8192 MiB` 固定页主机缓存）。
-- **实测收益**（8K 无 Vision 对照）：
-  - `CUDA initialized`：`2.8s → 119 ms`（**快 23×**）
-  - 稳态 `RssAnon`：`5,224 MiB → 482 MiB`（**省 4.74 GiB**）
-  - 服务就绪可用内存：`178.1 MiB → 6,691 MiB`（**净省 `+6.51 GiB`**）
-
-### 2. Tegra `nvmap` 页池满血回收公式（释放滞留 `3.68 GiB`）
-
-- **现象与根因**：推理进程退出后，Tegra `nvmap` 页池仍滞留约 `941,282` 个 4 KiB 页（**`3.68 GiB`**），导致 `MemAvailable` 从 `28.3 GiB` 跌至 `24.5 GiB`。`/sys/module/nvmap/parameters/shrink_page_pools` 只是允许内核 shrinker 回收的布尔开关，单独写入 `1` 不会触发实际回收，必须配合 `drop_caches`。
-- **根治命令**（进程退出后等 ~2 秒执行，建议写入服务 `ExecStartPre`）：
-  ```bash
-  sync && echo 1 > /sys/module/nvmap/parameters/shrink_page_pools && echo 3 > /proc/sys/vm/drop_caches
-  ```
-- **实测效果**：`/sys/kernel/debug/nvmap/pagepool/page_pool_available_pages` 从 `941,280` 瞬间归 `0`，`MemAvailable` 恢复至 **`27,975–28,279 MiB`**。
-
-### 3. Tegra 原生 CUDA 12.2 运行时替换 SBSA `libcublas`（解决 `cublasCreate failed (3)`）
-
-- **现象与根因**：原生 ARM64 编译容器 `nvidia/cuda:12.2.2-devel-ubuntu20.04` 携带的是服务器 ARM64 **SBSA** 架构库（`targets/sbsa-linux/lib/`），在 Tegra Orin 上调用 `cublasCreate()` 会直接失败报错 `cublasCreate failed (3)`。
-- **根治方案**：利用本二进制内置的 `RUNPATH=$ORIGIN/../lib`，将打包目录 `lib/` 中的以下三个文件替换为 **Tegra 原生 CUDA 12.2** 运行时库（来自 NVIDIA Tegra/L4T CUDA 12.2 `targets/aarch64-linux/lib`），系统驱动 `libcuda.so.1` 始终保持由 Orin 宿主提供、切勿打包：
-  ```bash
-  ln -sf /path/to/tegra-cuda-12.2/lib64/libcudart.so.12.2.140   ninfer-orin-sm87-cuda122/lib/libcudart.so.12
-  ln -sf /path/to/tegra-cuda-12.2/lib64/libcublas.so.12.2.5.6   ninfer-orin-sm87-cuda122/lib/libcublas.so.12
-  ln -sf /path/to/tegra-cuda-12.2/lib64/libcublasLt.so.12.2.5.6 ninfer-orin-sm87-cuda122/lib/libcublasLt.so.12
-  ```
-
-### 4. MTP 160 ms/轮 `cudaLaunchHostFunc` 同步点阻塞根因与源码修复
-
-- **现象与取证**：未修复前，只要同时启用 `--spec mtp` 与磁盘 `--ngram-table`，解码速度从 `41.2 tok/s` 暴跌至 **`9.9–10.9 tok/s`**（单轮 `201–203 ms`），即使换 `mmap` / `direct` / `1 GiB RAM 缓存`（命中率 82.3%）依然无解，且 `ngram stalls` 全程仅 `61–88 ms`。现场检查 `/sys/devices/platform/17000000.ga10b/load` 锁死在 **`105/1000`（GPU 闲置 ~90%）**，`gdb` 与内核栈定位到引擎线程反复卡死在 `tegra_drm_ioctl_syncpoint_wait -> dma_fence_default_wait`（调用链：`cudaStreamSynchronize ← wait_for_stream ← Executor::Impl::draft ← Qwen4ExpCore::Impl::speculative_round`）。
-- **根因**：`NgramDraftPrefetch` 在辅助流通过 `cudaLaunchHostFunc` 提交异步预读提示，再由 `join(main_stream)` 经 `cudaStreamWaitEvent` 令主推理流等待其完成；在 Tegra（`libnvrm_host1x` + `libnvcucompat` + CUDA 12.1 + `PREEMPT_RT`）上，这种跨流 host callback 同步每轮触发 **160–177 ms** syncpoint 阻塞。
-- **源码修复**（见 [`patches/02-orin-mtp-disable-draft-prefetch.patch`](patches/02-orin-mtp-disable-draft-prefetch.patch) 与 [`patches/03-orin-mtp-anchor-row-hint.patch`](patches/03-orin-mtp-anchor-row-hint.patch)）：
-  - **补丁 02**：在 `src/models/qwen4_exp/executor.cpp` 中，当检测到 `device.rank(head).compute_capability() == 87` 时默认跳过依赖 `cudaLaunchHostFunc` 的 `NgramDraftPrefetch`（保留 `NINFER_ENABLE_DRAFT_PREFETCH=1` 回归开关）。
-  - **补丁 03**：在跳过 `NgramDraftPrefetch` 的 `else` 分支补充 8 行纯主机侧 `hint_next(*drafting[j], anchors.subspan(j, 1))`（仅 `POSIX_FADV_WILLNEED`，零 CUDA 回调），在 GPU 运行 catch-up 与草稿步的同时异步预读下一轮 anchor 行，进一步将 `ngram_table` 停顿腰斩 **`-41%`**（`p50 2.0ms → 1.0ms`）、Decode GPU 占用拉升至 **`98.0%`**，512 思考与代码解码再净涨 **`+1.35 ~ +1.38 tok/s`**（零额外内存、逐 token 无损）。
-- **实测效果**：解码期 GPU 利用率从 **`10.5%` (`105/1000`) 拉回 `98.0%` (`980/1000`)**，`d1` 单轮耗时从 `201–203 ms` 骤降至 **`33.78–34.09 ms`**。
-
-### 5. Orin 16-SM 投机步数消融规律与 `--full-draft-head` 省内存技巧
-
-- **最优步数是 `--draft-tokens 1`（而非 `d2`/`d3`）**：Orin 仅有 16 SM，每增加 1 个 draft token，验证阶段边际耗时增加约 **`+10.5 ms`**，超过第 2/3 个 draft 的边际接受率收益：
-  - `d1`（推荐）：512 思考 **`50.19 tok/s`**（`34.58 ms/轮`，接受率 `73.2%`），384 代码 **`53.88 tok/s`**（`87.2%`）
-  - `d2`：`45.03 tok/s`（`45.30 ms/轮`，`51.8%`）；加 `--draft-min-p 0.5` 为 `46.86 tok/s`
-  - `d3`：跌至 `39.87 tok/s`（`53.96 ms/轮`，`38.2%`）
-- **`--full-draft-head` 省 `+204–211 MiB` 统一内存**：不加载独立的 proposal head 权重而直接复用主模型 `lm_head`，实测立省 **`+205 MiB`**（128K 最低余量 `1,429 → 1,634 MiB`；256K `int8` 最低余量 `601 → 796 MiB`），接受率反而提升（`73.2% → 76.2%`），解码吞吐仅微降 `~1.2 tok/s`。
+### 新旧 MTP 选型说明（SC117 2026-12-07 新版 vs 旧版）
+- **升级 `2026-12-07` 新 MTP**：显著抬升理工类长窗口（`d=3`）命中率——`code` `d=3` 轮数由 `2 → 116`（`73.68 → 74.78 tok/s`）、`math` `d=3` 轮数由 `20 → 92`（`mtp_tps 65.2 → 90.2`，`85.67 → 86.01 tok/s`）、`json` 总接受率 `56.6% → 60.1%`，适合偏重代码、数学推理与结构化输出的场景；
+- **保留旧版 MTP**：在自由中文长生成（`zh`）中稳态略高约 `+2 tok/s`（`55.05` vs `53.05 tok/s`）；
+- **零重转可逆切换**：通过 [`scripts/graft_mtp_ninfer.py`](scripts/graft_mtp_ninfer.py) 仅原地等长替换 `.ninfer` 中 28 个 `mtp/*` 对象（文件总长变化 **`±0 B`**，主模型/Vision/DFlash2/Proposal 100% 不动），并可导出备份包一键还原。
 
 ---
 
@@ -94,57 +77,52 @@
 
 ```text
 .
-├── BASE_COMMIT.txt                                   # 上游 ninfer-all 基准提交与参考仓库清单
+├── BASE_COMMIT.txt                                   # 上游 ninfer-all 基准提交 (b6d5ef5d / 2026-12-07.9) 与 S1-S6 累积说明
 ├── LICENSE                                           # MIT 协议（仅适用本仓库补丁/脚本/文档）
 ├── README.md                                         # 本说明文档
 ├── deploy/
-│   ├── ninfer-serve.service                          # 生产级 systemd 服务模板（M3 档位 + LAZY 加载）
+│   ├── ninfer-serve.service                          # S6 Hybrid 生产 systemd 服务模板（256K rk4v4 + GDN FP32 + Vision + PLE disk）
+│   ├── ninfer-serve.override.conf                    # 现有服务的 systemd drop-in override 脱敏模板
 │   └── nvmap-preflight.sh                            # 启动前 nvmap 页池满血回收与可用内存检查脚本
 ├── docs/
-│   ├── MODEL_AND_RUN_PARAMS.md                       # 实机运行模型名称、HuggingFace 下载直链与完整参数详解
-│   ├── PORT_NOTES.md                                 # 8 项 CUDA 12.2 / sm_87 移植改动 + MTP 修复详述
-│   └── BENCHMARKS.md                                 # 全量消融实验与同口径压测矩阵
+│   ├── MODEL_AND_RUN_PARAMS.md                       # 运行模型、SC117 MTP 嫁接来源、DFlash2 与全参数详解
+│   ├── PORT_NOTES.md                                 # sm_87 / CUDA 12.2 移植、S1-S6 演进与 S6-1c proposal/head 修复详述
+│   └── BENCHMARKS.md                                 # 全量消融实验（v3/v5 + S0-S6 R(w)/CP_ASYNC/Hybrid/PPL/12-07 MTP）
 ├── patches/
-│   ├── ninfer-port-sm87-cuda122.patch                # 完整 26 文件合并补丁（含 01+02+03+05+06+carbon_01~04，构建脚本默认使用）
-│   ├── 01-sm87-cuda122-port.patch                    # 原始 19 文件 sm_87 + CUDA 12.2 移植补丁
-│   ├── 02-orin-mtp-disable-draft-prefetch.patch      # Orin MTP 同步点卡顿修复补丁
-│   ├── 03-orin-mtp-anchor-row-hint.patch             # Orin 纯主机侧 anchor 行异步预读优化（+1.35 tok/s）
-│   ├── 05-qwen4-exp-gdn-state-fp16.patch             # 6 行接入 qwen4_exp --gdn-state-fp16（+1.3 tok/s，净省 +87 MiB）
-│   ├── 06-sm87-moe-decode-occupancy-knobs.patch      # sm_87 MoE T<=2 活跃块 4→6/5（0 spill，单项狂涨 +3.8~4.2 tok/s）
-│   ├── carbon_01_mtp_catchup_kv_only.patch           # 裁剪 mtp_catch_up 32.3 MB 死权重 + 挽回 MTP prefill 掉速（+35 tok/s prefill）
-│   ├── carbon_02_ngram_inline_resident_fastpath.patch # 修复 io_uring 下误关页缓存内联直读 + 免除命中态计时事件
-│   ├── carbon_03_gguf_16sm_fusion_unroll.patch       # 16-SM GGUF jobs 融合预算放宽 + Q5_K/Q6_K/Q8_0 KS=2048/4096 静态展开
-│   └── carbon_04_hc_down_16sm_tailwave.patch         # 消除超连接 hc_down_narrow_q8 65→64 CTA 16-SM 尾波串行
+│   ├── s6-orin-sm87.patch                            # [当前主推] 基于 b6d5ef5d 的 S1-S6 全量累积补丁（70 文件）
+│   ├── ninfer-port-sm87-cuda122.patch                # [历史 v5] 基于 009f86c4 的合并补丁
+│   └── ... (01-06, carbon_01-04 历史分拆补丁)
 ├── profiles/
-│   └── device-profiles-orin-16sm.json                # 16-SM Orin 实机 75 键完整校准档（含 28 个 GGUF 路由键，开箱即用）
+│   ├── device-profiles-s6.json                       # [当前主推] S6 75 键 Orin sm_87 安全校准档（route_catalog=ed67ff640d9311bb）
+│   └── device-profiles-orin-16sm.json                # [历史 v5] 16-SM Orin 75 键校准档
 └── scripts/
-    ├── build-arm64-cuda122.sh                        # 原生 ARM64 Docker 一键编译（默认含补丁 06 宏）+ 静态校验 + 打包脚本
-    └── trim_ninfer_proposal.py                       # 纯标准库流式裁剪 .ninfer proposal_head（131K→65K，净省 105 MiB + -0.7 ms/轮）
+    ├── build-s6-arm64-cuda122.sh                     # [当前主推] S6 原生 ARM64 Docker 一键编译 + 静态校验 + 打包脚本
+    ├── graft_mtp_ninfer.py                           # SC117 2026-12-07 MTP 原地等长嫁接工具（支持全量 GGUF / BPDELTA1 / bundle 导出）
+    ├── repack_dflash2_q4k.py                         # [可选实验] 离线将 DFlash2 投影/码本重打包为 Q4_K / Q4_0（生产默认纯无损）
+    ├── build-arm64-cuda122.sh                        # [历史 v5] Docker 一键编译脚本
+    └── trim_ninfer_proposal.py                       # 流式裁剪 .ninfer proposal_head（131K→65K，省 105 MiB）
 ```
 
 ---
 
-## 完整复现步骤 / Full Reproduction Guide
+## 快速安装、SC117 MTP 嫁接与回滚指南
 
-### 方式一（免编译）：直接下载预编译 Release 包
+### 方式一（免编译）：下载 `v6-s6-hybrid` Release 预编译包
 
-前往 [GitHub Releases](https://github.com/hkebei/ninfer-orin-sm87/releases) 下载最新 `v5-tier3` 预编译压缩包（已内置纯 `sm_87` `ninfer-multicall`、**Tegra 原生 CUDA 12.2 运行时库**、75 键 `device-profiles-orin-16sm.json` 与 `trim_ninfer_proposal.py`，解压即用，无需再次替换 SBSA `libcublas`）：
+前往 [GitHub Releases](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v6-s6-hybrid) 下载 **`v6-s6-hybrid`** 资产包（`ninfer-multicall-v6-s6-hybrid-orin-sm87.tar.gz` 与 `SHA256SUMS.txt`）：
 
 ```bash
-sha256sum -c ninfer-orin-sm87-cuda122-v5-tier3.tar.gz.sha256
-mkdir -p /opt/ninfer-orin
-tar -xzf ninfer-orin-sm87-cuda122-v5-tier3.tar.gz --strip-components=1 -C /opt/ninfer-orin
+sha256sum -c SHA256SUMS.txt
+mkdir -p /var/lib/llm/ninfer-v3
+tar -xzf ninfer-multicall-v6-s6-hybrid-orin-sm87.tar.gz -C /var/lib/llm/ninfer-v3
 ```
 
-下载并校验后可直接跳到 **步骤 2** 准备模型与 **步骤 4** 启动（生产常驻可直接套用 [`deploy/ninfer-serve.service`](deploy/ninfer-serve.service) 与 [`deploy/nvmap-preflight.sh`](deploy/nvmap-preflight.sh)）。
+> **Tegra CUDA 12.2 运行时提醒**：`ninfer-multicall.s6` 依赖系统驱动 `libcuda.so.1` 以及 Tegra 原生 CUDA 12.2 运行时库（`libcudart.so.12`、`libcublas.so.12`、`libcublasLt.so.12`，位于 `lib/` 或系统的 Tegra CUDA 12.2 目录）。若从全新环境部署而非升级现有 `v5-tier3` 环境，请确保 `lib/` 中放置的是 **Tegra 原生** CUDA 12.2 运行时库（可从 `v5-tier3` Release 压缩包的 `lib/` 提取，切勿使用 Docker 容器内 SBSA 库，否则会报 `cublasCreate failed (3)`）。
 
-### 步骤 1（从源码编译）：在原生 ARM64 机器上 Docker 一键编译
-
-> 要求：原生 `aarch64` Linux 主机（切勿使用 QEMU 模拟，磁盘需约 25 GB 空闲空间）。  
-> 挂载 `-v "$PWD/work:/work"` 可持久化源码树与 Ninja 编译缓存，后续改补丁只需增量重编，无需重头全编。
+### 方式二（从源码编译 S6）：原生 ARM64 Docker 一键编译
 
 ```bash
-git clone <your-repo-url> ninfer-orin-sm87
+git clone https://github.com/hkebei/ninfer-orin-sm87.git
 cd ninfer-orin-sm87
 mkdir -p work
 
@@ -152,128 +130,86 @@ docker run --rm -it \
   -v "$PWD:/io" \
   -v "$PWD/work:/work" \
   nvidia/cuda:12.2.2-devel-ubuntu20.04 \
-  bash /io/scripts/build-arm64-cuda122.sh
+  bash /io/scripts/build-s6-arm64-cuda122.sh
 ```
 
-构建脚本将自动完成：安装 `g++-12` / CMake / Ninja → 检出固定上游提交 → 应用 `patches/ninfer-port-sm87-cuda122.patch` → 仅编纯 `sm_87` SASS（0 PTX）与静态 `libstdc++` → `cuobjdump` / `readelf` 强制静态校验 → 打包输出 `ninfer-orin-sm87-cuda122.tar.gz`。
+脚本将基于 `b6d5ef5d8b90d96560b504bfa5b7096215dcc231` 自动应用 `patches/s6-orin-sm87.patch`，构建纯 `sm_87` SASS（`0 PTX`）与静态 `libstdc++`，并在 `out/` 生成 `ninfer-multicall.s6` 与发布压缩包。
 
-确认脚本输出 `verification passed`：
-- `cuobjdump`: `752 cubins, 752 of them sm_87, 0 PTX entries`
-- `readelf`: `GLIBC_2.30 (<= 2.31)`、`GLIBCXX=0`、`CXXABI=0`、`RUNPATH=[$ORIGIN/../lib]`
-
-### 步骤 2：准备模型与 n-gram 表产物
-
-**方式 A（推荐）：直接下载预转换 NInfer v3 产物**
-- 主模型：`WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3`（约 20.15 GiB，含 Text + Vision + MTP + Proposal Head）
-- 独立 n-gram 表：`WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3`（约 10.73 GiB，含热点行画像）
-
-**方式 B：从 Unsloth GGUF 本地 CPU 转换（无需 GPU，Python 3.11 + PyTorch CPU + NumPy）**
-```bash
-# 拉取官方配置与分词器（无需 safetensors）
-hf download Qwen/Qwen4-35B-A3B --local-dir /path/to/models/Qwen4-35B-A3B \
-  --include '*.json' 'tokenizer-compat/*'
-
-cd work/ninfer-all
-G=/path/to/models/Qwen4-35B-A3B-GGUF   # 内含 UD-IQ4_XS/ 两分片与 mmproj-BF16.gguf
-
-# 1) 转换主模型（Text + Vision + MTP + 131,072 行 Proposal Head）
-python3.11 -m tools.convert --model /path/to/models/Qwen4-35B-A3B \
-  --recipe qwen3_8_flash_next_gguf --components text,vision,mtp \
-  --source gguf=$G/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --source ngram=$G/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
-  --source vision=$G/mmproj-BF16.gguf \
-  --device cpu --rows-per-chunk 65536 \
-  --name qwen4-35b-a3b --proposal \
-  --out /path/to/models/Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer
-
-# 2) 转换独立 n-gram (PLE/Engram) 表产物
-python3.11 -m tools.convert --model /path/to/models/Qwen4-35B-A3B \
-  --recipe qwen3_8_flash_next_gguf --components ngram \
-  --source ngram=$G/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
-  --device cpu --rows-per-chunk 65536 \
-  --out /path/to/models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer
-```
-
-### 步骤 3：部署到 Orin、替换 Tegra CUDA 12.2 库与加载 16-SM 校准档
+### 推荐启动配置（S6 Hybrid 纯无损生产档）
 
 ```bash
-# 1. 解压产物到 Orin，并用 Tegra 原生 CUDA 12.2 替换 lib/ 下的 SBSA 运行时库
-tar -xzf ninfer-orin-sm87-cuda122.tar.gz -C /path/to/install
-ln -sf /path/to/tegra-cuda-12.2/lib64/libcudart.so.12.2.140   /path/to/install/ninfer-orin-sm87-cuda122/lib/libcudart.so.12
-ln -sf /path/to/tegra-cuda-12.2/lib64/libcublas.so.12.2.5.6   /path/to/install/ninfer-orin-sm87-cuda122/lib/libcublas.so.12
-ln -sf /path/to/tegra-cuda-12.2/lib64/libcublasLt.so.12.2.5.6 /path/to/install/ninfer-orin-sm87-cuda122/lib/libcublasLt.so.12
-
-# 2. 检查动态库解析（libcuda.so.1 必须指向系统 Tegra 驱动，其余指向 ../lib）
-ldd /path/to/install/ninfer-orin-sm87-cuda122/bin/ninfer-multicall
-
-# 3. 直接复用本仓库提供的 16-SM Orin 校准档（省去首次 5–10+ 分钟校准）
-cp profiles/device-profiles-orin-16sm.json /path/to/install/device-profiles-orin-16sm.json
-# 若硬件 SM 数不同（如 8-SM Orin Nano/NX），可自行运行：
-# CUDA_MODULE_LOADING=LAZY /path/to/install/ninfer-orin-sm87-cuda122/bin/ninfer-calibrate
-```
-
-### 步骤 4：推荐启动命令（启动前务必先回收 `nvmap` 页池）
-
-```bash
-# 每次冷启动前执行，回收滞留 nvmap 页池与文件系统页缓存
+# 1. 启动前回收 nvmap 页池
 sync && echo 1 > /sys/module/nvmap/parameters/shrink_page_pools && echo 3 > /proc/sys/vm/drop_caches
-```
 
-#### 档位 `M3`（首选纯无损常驻）：256K `rk4v4` + GDN FP32 无损 + `c1024` + Vision + MTP `d1` + `lookup-ngram`（配合 75 键校准与 `prop65k`，实测代码 **`61.95 tok/s`**、20.5K `xhigh` 全程 **`60.22 tok/s`**（代码段 **`68.34 tok/s`**），剩余内存 **`1,119–1,149 MiB`**）
-```bash
+# 2. 启动 S6 Hybrid（256K rk4v4 + GDN FP32 无损 + GPU Vision + disk PLE）
 CUDA_MODULE_LOADING=LAZY \
-NINFER_DEVICE_PROFILES=/path/to/install/device-profiles-orin-16sm.json \
-/path/to/install/ninfer-orin-sm87-cuda122/bin/ninfer-serve \
-  /path/to/models/Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer \
+NINFER_DEVICE_SPAN_CHUNKS=4 \
+NINFER_MAX_LOGIT_ROWS=64 \
+NINFER_DEVICE_PROFILES=/var/lib/llm/ninfer-v3/device-profiles-s6.json \
+/var/lib/llm/ninfer-v3/bin/ninfer-serve \
+  /path/to/models/Qwen4-35B-A3B-UD-IQ4_XS-dflash2-ninfer-v3-prop65k.ninfer \
   --ngram-table /path/to/models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer \
   --host 0.0.0.0 --port 8080 --model-id qwen4-35b-a3b \
   --max-concurrency 1 --expert-residency device \
   --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
   --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
-  --spec mtp --draft-tokens 1 \
+  --spec hybrid --draft-tokens 4 --adaptive-mtp \
   --lookup-ngram 8 --lookup-draft-tokens 3 \
-  --vision --host-cache-mib 0 \
+  --vision --cors --host-cache-mib 0 \
   --ngram-residency disk --ngram-io buffered \
   --response-store-max-mib 16 --media-cache-mib 64
 ```
-> 注：
-> 1. **100% 数学无损常驻**：默认不加 `--gdn-state-fp16`（保持 GDN 线性注意力 FP32 状态），以上全部 6 项加速（75 键校准、补丁 `03/06/carbon_01~04`、`lookup-ngram`、`prop65k`）均不改变主模型前向精度；若追求极限吞吐或额外再省 `~87 MiB` 内存，可按需追加可选参数 `--gdn-state-fp16`（代码约 `+1.4 tok/s`，长文压测余量升至 `1,207 MiB`）。
-> 2. 仓库内 `profiles/device-profiles-orin-16sm.json` 已预置 **75 键完整实机校准**（含全部 28 个 `gguf_*` 路由键，自动避开 `mxfp4`），单凭此档零代码改动即可带来 `+84 tok/s` Prefill 与 `+1.3–1.4 tok/s` Decode 提升。
-> 3. 可选使用 [`scripts/trim_ninfer_proposal.py`](scripts/trim_ninfer_proposal.py) 将现有 `.ninfer` 的 `proposal_head` 流式裁剪至 65,536 行（自动保护 `eos_token_id`、写后结构校验），免重转全模型即可再省 `105.25 MiB` 内存与 `-0.6~0.7 ms/轮`。
-> 4. Orin 实测对比显示 `--kv-dtype rk4v4` 显著优于 `--kv-dtype nvfp4`（`nvfp4` 会令高思考 MTP 接受率由 `74.4%` 跌至 `52.7%`，掉速 `-12.3%` 且多占 44 MiB）；`--ngram-io buffered` 显著优于 `direct`（详见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)）。
 
-#### 档位 `M1b`（256K 8-bit 高精度 KV）：256K `int8` + `c512` + Vision + MTP `d1 --full-draft-head`（最低余量 `796 MiB`）
-将 `M3` 命令中的 KV/Chunk/MTP 参数替换为：
+> 若使用的 `.ninfer` 模型仅含 MTP 不含 DFlash2（如 `WaveCut` 预转换产物），请将 `--spec hybrid --draft-tokens 4` 替换为 `--spec mtp --draft-tokens 3 --adaptive-mtp`（S4+S5 已修复 `d=2` 跳过与双台阶断崖，实测 `72.40 tok/s`）。生产完整 systemd 模板见 [`deploy/ninfer-serve.service`](deploy/ninfer-serve.service) 与 [`deploy/ninfer-serve.override.conf`](deploy/ninfer-serve.override.conf)。
+
+### SC117 `2026-12-07` 新版 MTP 原地等长嫁接教程
+
+`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` 于 `2026-12-07` 同步了官方新版 MTP 权重，并提供仅 `566.4 MiB` 的 `BPDELTA1` 增量补丁 [`UD-IQ4_XS-mtp-20261207.bin`](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/blob/main/mtp_patch/UD-IQ4_XS-mtp-20261207.bin)（SHA256 `3d8f427ad2f4c7fb3071c696a4276257cc7913eafb1844b5c5ab8795f41d9b13`）。使用 [`scripts/graft_mtp_ninfer.py`](scripts/graft_mtp_ninfer.py) 可在**不重新转换 20.5 GiB 主模型**的前提下，原地等长替换 `.ninfer` 内全部 28 个 `mtp/*` 对象（`597,505,536 B`，文件总大小变化 **`±0 B`**）：
+
 ```bash
-  --max-context 262144 --kv-capacity 262144 --kv-dtype int8 --kv-resident all \
-  --prefill-chunk 512 --prefill-cublas --fast-prefill-kernel \
-  --spec mtp --draft-tokens 1 --full-draft-head --vision --host-cache-mib 0
+# 0. 先备份原版 28 个 mtp/* 对象（使用旧版 Shard-1 GGUF 导出或对原 .ninfer 导出备份 bundle）
+python3 scripts/graft_mtp_ninfer.py \
+  --repo /path/to/ninfer-all \
+  --header-or-artifact /path/to/target.ninfer \
+  --gguf /path/to/old-UD-IQ4_XS-00001-of-00002.gguf \
+  --export-bundle ./backups/mtp-pre-20261207
+
+# 1. Dry-run 校验（对照 BPDELTA1 增量补丁，确认 28 个对象全部匹配）
+python3 scripts/graft_mtp_ninfer.py \
+  --repo /path/to/ninfer-all \
+  --header-or-artifact /path/to/target.ninfer \
+  --gguf /path/to/old-UD-IQ4_XS-00001-of-00002.gguf \
+  --bpdelta /path/to/UD-IQ4_XS-mtp-20261207.bin \
+  --dry-run
+
+# 2A. 若本机直接操作 .ninfer：原地替换并做写后读回 SHA256 校验
+python3 scripts/graft_mtp_ninfer.py \
+  --repo /path/to/ninfer-all \
+  --header-or-artifact /path/to/target.ninfer \
+  --gguf /path/to/old-UD-IQ4_XS-00001-of-00002.gguf \
+  --bpdelta /path/to/UD-IQ4_XS-mtp-20261207.bin \
+  --in-place
+
+# 2B. 若 Orin 端无 Python/PyTorch 环境：在构建机导出独立增量包，拷到 Orin 用 node apply.sh 原地写入
+python3 scripts/graft_mtp_ninfer.py \
+  --repo /path/to/ninfer-all \
+  --header-or-artifact ./header.bin \
+  --gguf /path/to/old-UD-IQ4_XS-00001-of-00002.gguf \
+  --bpdelta /path/to/UD-IQ4_XS-mtp-20261207.bin \
+  --export-bundle ./mtp-20261207-bundle
+# 在 Orin 上执行（含 SHA256 校验 + fsync + 读回校验）：
+bash ./mtp-20261207-bundle/apply.sh /path/to/target.ninfer
 ```
 
-#### 档位 `M4`（128K 极速宽余量）：128K `int8` + `c1024` + Vision + MTP `d1`（最低余量 `1,403 MiB`）
-将 `M3` 命令中的上下文与 KV 参数替换为：
-```bash
-  --max-context 131072 --kv-capacity 131072 --kv-dtype int8 --kv-resident all \
-  --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
-  --spec mtp --draft-tokens 1 --vision --host-cache-mib 0
-```
+### 从 `v6-s6-hybrid` 回滚至 `v5-tier3`（及 MTP 回滚）
 
-#### 档位 `S11`（无 MTP 最高预填充 / 零投机抖动）：256K `int8` + `c1024` + Vision + `--spec none`（最低余量 `1,071 MiB`，16.9K 预填充 `895 tok/s`）
-将 `M3` 命令中的 KV 与投机参数替换为：
-```bash
-  --max-context 262144 --kv-capacity 262144 --kv-dtype int8 --kv-resident all \
-  --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
-  --spec none --vision --host-cache-mib 0
-```
+1. **二进制与服务回滚**：将 `bin/ninfer-multicall` 切回 `v5-tier3` 二进制，环境变量 `NINFER_DEVICE_PROFILES` 切回 `device-profiles-orin-16sm.json`（移除 `NINFER_DEVICE_SPAN_CHUNKS` / `NINFER_MAX_LOGIT_ROWS`），参数切回 `--spec mtp --draft-tokens 1 --lookup-ngram 8 --lookup-draft-tokens 3`，执行 `systemctl daemon-reload && systemctl restart ninfer-serve`。
+2. **MTP 权重回滚**：使用嫁接前导出的 `./backups/mtp-pre-20261207/apply.sh /path/to/target.ninfer` 即可原位还原旧版 MTP。
 
 ---
 
-## 致谢 / Acknowledgments
+## 致谢与许可 / Acknowledgments & License
 
 - 上游引擎：[`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all)（NInfer v3）与 [`Neroued/ninfer`](https://github.com/Neroued/ninfer)
-- Orin v2 移植参考：[`calvinvette/ninfer-jetson-orin`](https://github.com/calvinvette/ninfer-jetson-orin)
-- 模型与预转换产物：[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)、Unsloth `UD-IQ4_XS` GGUF 量化及 WaveCut 发布的 NInfer v3 预转换产物
-
-## 许可说明 / License
-
-本仓库自研补丁、构建脚本、硬件校准档与文档基于 [MIT License](LICENSE) 开源；上游 `iamwavecut/ninfer-all`、`Qwen/Qwen4-35B-A3B` 及第三方预转换产物遵循其各自原有许可协议。
+- 模型与权重生态：[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)、[`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF`](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF)、[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)、Unsloth `UD-IQ4_XS` 与 WaveCut NInfer v3 转换产物
+- 本仓库自研补丁、构建/嫁接脚本、硬件校准档与文档基于 [MIT License](LICENSE) 开源；上游工程及模型权重遵循各自原有许可。

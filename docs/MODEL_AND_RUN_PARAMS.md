@@ -1,6 +1,6 @@
 # Orin 实机运行模型、下载链接与完整启动参数
 
-> 对应运行版本：[`v5-tier3`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v5-tier3)（合入补丁 `01 + 02 + 03 + 05 + 06 + carbon_01~04` + 75 键 GGUF 校准，默认推荐 **GDN FP32 纯无损** 256K `rk4v4` + GPU Vision + MTP `d1` + `--lookup-ngram 8/3` 生产档位 `M3`；可选 `--gdn-state-fp16` 与 `scripts/trim_ninfer_proposal.py` 裁剪 `prop65k`）  
+> 对应运行版本：[`v6-s6-hybrid`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v6-s6-hybrid)（基于 `iamwavecut/ninfer-all@b6d5ef5d` / `2026-12-07.9` + `patches/s6-orin-sm87.patch` + 75 键 `device-profiles-s6.json`，默认推荐 **GDN FP32 纯无损** 256K `rk4v4` + GPU Vision + `--spec hybrid --draft-tokens 4 --adaptive-mtp` + `--lookup-ngram 8/3` + 磁盘 PLE；向下兼容历史 [`v5-tier3`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v5-tier3)）  
 > 目标硬件：NVIDIA Orin（32 GB 统一内存 / 约 28.7 GiB 可用，0 swap，`sm_87`，16 SM @ 1275 MHz，CUDA 12.1 驱动）
 
 ---
@@ -42,8 +42,15 @@
 
 | 来源 | 用途 | 链接 |
 |---|---|---|
-| 官方原版模型 | 提供 `*.json` 与 `tokenizer-compat/*` 配置 | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) |
+| 官方原版模型 | 提供 `*.json` 与 `tokenizer-compat/*` 配置（`e45bb952` 含 `2026-12-07` 新版 MTP） | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) |
 | Unsloth GGUF 量化 | 提供 `UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`、`00002-of-00002.gguf` 与 `mmproj-BF16.gguf` | [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| SC117 去拒绝版 + 12-07 MTP 增量补丁 | 提供 `UD-IQ4_XS` 去拒绝版 GGUF 与 `566.4 MiB` `BPDELTA1` 增量补丁 `mtp_patch/UD-IQ4_XS-mtp-20261207.bin`（SHA256 `3d8f427ad2f4c7fb3071c696a4276257cc7913eafb1844b5c5ab8795f41d9b13`） | [`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF`](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF) |
+| DFlash2 草稿权重 | 用于 `--spec hybrid` / `--spec dflash2`（转换时 `--components text,vision,mtp,dflash2 --proposal`） | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) |
+
+> **SC117 `2026-12-07` 新 MTP 嫁接与选型说明**：
+> - 可使用 [`scripts/graft_mtp_ninfer.py`](../scripts/graft_mtp_ninfer.py) 基于旧版 GGUF + `UD-IQ4_XS-mtp-20261207.bin` 对现有 `.ninfer` 原地等长替换 28 个 `mtp/*` 对象（`±0 B` 体积变化，主模型/Vision/DFlash2/Proposal 逐字节不变）。
+> - **选型**：12-07 新 MTP 在 `code`（`73.68 → 74.78 tok/s`）、`math`（`85.67 → 86.01 tok/s`、`d=3` 轮数 `20 → 92`）与 `json` 接受率（`56.6% → 60.1%`）表现更佳；旧版 MTP 在纯中文（`zh`）略高约 `+2 tok/s`（`55.05` vs `53.05 tok/s`）。
+> - **可选实验工具**：[`scripts/repack_dflash2_q4k.py`](../scripts/repack_dflash2_q4k.py) 可离线将 DFlash2 投影重打包为 `Q4_K` / 码本 `Q4_0`（仅作省内存实验用途，生产默认使用纯无损权重）。
 
 ---
 
@@ -63,29 +70,33 @@ echo 3 > /proc/sys/vm/drop_caches
 
 | 变量 | 值 | 作用 |
 |---|---|---|
-| `CUDA_MODULE_LOADING` | `LAZY` | **极关键**：避免 CUDA 12.1 驱动默认 `EAGER` 模式启动解压 568 MiB fatbin 吃掉 5.2 GiB `RssAnon`，立省 `+6.51 GiB` 内存 |
-| `NINFER_DEVICE_PROFILES` | `/opt/ninfer-orin/device-profiles-orin-16sm.json` | 指向 16-SM Orin 预校准路由文件，跳过首次启动 5–10+ 分钟校准 |
+| `CUDA_MODULE_LOADING` | `LAZY` | **极关键**：避免 CUDA 12.1 驱动默认 `EAGER` 模式启动解压 fatbin 吃掉数 GiB `RssAnon`，立省 `+6.51 GiB` 内存 |
+| `NINFER_DEVICE_SPAN_CHUNKS` | `4` | S1/S6 统一内存护栏：限制设备 span 分块预留，控制 256K + Hybrid 内存峰值 |
+| `NINFER_MAX_LOGIT_ROWS` | `64` | S1/S6 统一内存护栏：限制最大 logit 行工作区（配合 `c1024` 兼顾高吞吐与 `~2.35 GiB` 余量） |
+| `NINFER_DEVICE_PROFILES` | `/var/lib/llm/ninfer-v3/device-profiles-s6.json` | 指向 S6 75 键 Orin 安全校准档（`route_catalog=ed67ff640d9311bb`），跳过校准并绕过上游 `mxfp4` 越界崩溃 |
 
-### 3.3 实机运行命令行（`M3` 推荐全能档）
+### 3.3 实机运行命令行（S6 Hybrid 纯无损生产推荐档）
 
 ```bash
 CUDA_MODULE_LOADING=LAZY \
-NINFER_DEVICE_PROFILES=/opt/ninfer-orin/device-profiles-orin-16sm.json \
-/opt/ninfer-orin/bin/ninfer-serve \
-  /path/to/models/qwen4-ninfer/Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer \
+NINFER_DEVICE_SPAN_CHUNKS=4 \
+NINFER_MAX_LOGIT_ROWS=64 \
+NINFER_DEVICE_PROFILES=/var/lib/llm/ninfer-v3/device-profiles-s6.json \
+/var/lib/llm/ninfer-v3/bin/ninfer-serve \
+  /path/to/models/qwen4-ninfer/Qwen4-35B-A3B-UD-IQ4_XS-dflash2-ninfer-v3-prop65k.ninfer \
   --ngram-table /path/to/models/qwen4-ninfer/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer \
   --host 0.0.0.0 --port 8080 \
   --model-id qwen4-35b-a3b \
   --max-concurrency 1 --expert-residency device \
   --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
   --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
-  --spec mtp --draft-tokens 1 \
+  --spec hybrid --draft-tokens 4 --adaptive-mtp \
   --lookup-ngram 8 --lookup-draft-tokens 3 \
   --vision --cors \
   --host-cache-mib 0 \
   --ngram-residency disk --ngram-io buffered \
   --response-store-max-mib 16 --media-cache-mib 64 \
-  --request-log-jsonl /opt/ninfer-orin/logs/ninfer_requests.jsonl \
+  --request-log-jsonl /var/lib/llm/ninfer-v3/logs/ninfer_requests.jsonl \
   --request-log-max-mib 16 --request-log-keep 2 \
   --log-stats-interval-ms 5000
 ```
@@ -94,7 +105,7 @@ NINFER_DEVICE_PROFILES=/opt/ninfer-orin/device-profiles-orin-16sm.json \
 
 | 参数 | 取值 | 说明与实测依据 |
 |---|---|---|
-| 主位置参数 | `Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer` | 主模型权重路径 |
+| 主位置参数 | `*.ninfer` | 主模型权重路径（开启 `--spec hybrid` 时需含 `text`、`mtp`、`dflash2` 与 `proposal/head`；若仅含 `mtp` 请改用 `--spec mtp --draft-tokens 3 --adaptive-mtp`） |
 | `--ngram-table` | `Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer` | 独立 PLE/Engram n-gram 表路径 |
 | `--host` / `--port` | `0.0.0.0` / `8080` | OpenAI 兼容 HTTP API 监听地址与端口 |
 | `--model-id` | `qwen4-35b-a3b` | `/v1/models` 返回及请求匹配的模型标识 |
@@ -103,10 +114,10 @@ NINFER_DEVICE_PROFILES=/opt/ninfer-orin/device-profiles-orin-16sm.json \
 | `--max-context` / `--kv-capacity` | `262144` / `262144` | 开启完整 256K 上下文窗口与 KV 容量 |
 | `--kv-dtype` | `rk4v4` | 旋转 4-bit KV 量化（Orin 实测大幅优于 `nvfp4`：512 高思考 `50.4–51.7` vs `44.2 tok/s`，接受率 `74.4%` vs `52.7%`） |
 | `--kv-resident` | `all` | 全层 KV 常驻设备 |
-| `--prefill-chunk` | `1024` | 预填充块大小（配合以下两项把 10.5K/16.9K 预填充拉至 `814–815 tok/s`） |
+| `--prefill-chunk` | `1024` | 预填充块大小（配合以下两项把 10.5K/16.9K 预填充拉至最高 `933 tok/s`） |
 | `--prefill-cublas` / `--fast-prefill-kernel` | 开启 | 使用 Tegra CUDA 12.2 cuBLAS 与快速预填充核 |
-| `--spec` / `--draft-tokens` | `mtp` / `1` | 开启 1 步 MTP 投机解码（16-SM Orin 最优，优于 `d2`/`d3`） |
-| `--lookup-ngram` / `--lookup-draft-tokens` | `8` / `3` | 开启上下文匹配草稿（长文摘录提速 `+3%~8%`，改代码/复述飙至 `73.7–80.3 tok/s`） |
+| `--spec` / `--draft-tokens` / `--adaptive-mtp` | `hybrid` / `4` / 开启 | S6 核心：MTP + DFlash2 常驻自适应切换（代码 `74.78`、数学 `86.01`、中文自动回落 MTP 零回退，综合 `75.48–75.70 tok/s`，最低内存余量 `2,309–2,322 MiB`） |
+| `--lookup-ngram` / `--lookup-draft-tokens` | `8` / `3` | 开启上下文匹配草稿（长文摘录提速，改代码/复述飙至 `104.56 tok/s`） |
 | `--vision` / `--cors` | 开启 | 启用 GPU 视觉塔（`mmproj-BF16`）与跨域 HTTP 响应头 |
 | `--host-cache-mib` | `0` | **必设**：关闭默认 `8192 MiB` 固定页主机前缀缓存，防直接 OOM |
 | `--ngram-residency` / `--ngram-io` | `disk` / `buffered` | 10.73 GiB n-gram 表留盘并走 Linux page cache（比 `direct` 少 `44%` 停顿） |
@@ -117,5 +128,5 @@ NINFER_DEVICE_PROFILES=/opt/ninfer-orin/device-profiles-orin-16sm.json \
 
 ## 4. 配套部署参考
 
-- 一键打包与系统服务配置模板见：[`deploy/ninfer-serve.service`](../deploy/ninfer-serve.service) 与 [`deploy/nvmap-preflight.sh`](../deploy/nvmap-preflight.sh)
+- 一键打包与系统服务配置模板见：[`deploy/ninfer-serve.service`](../deploy/ninfer-serve.service)、[`deploy/ninfer-serve.override.conf`](../deploy/ninfer-serve.override.conf) 与 [`deploy/nvmap-preflight.sh`](../deploy/nvmap-preflight.sh)
 - 同口径基准压测数据见：[`docs/BENCHMARKS.md`](BENCHMARKS.md)

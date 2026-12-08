@@ -1,13 +1,19 @@
-repo_url=https://github.com/iamwavecut/ninfer-all
-commit=009f86c484dd9d476e5b521b500a85e8d0a31fb8
-commit_date=2026-12-05 20:23:51 +0100
-commit_subject=Merge pull request #645 from iamwavecut/dev/qwen4-vision-overlay
-patch=ninfer-port-sm87-cuda122.patch
-apply=git -C ninfer-all checkout 009f86c484dd9d476e5b521b500a85e8d0a31fb8 && git -C ninfer-all apply ninfer-port-sm87-cuda122.patch
-target=Jetson AGX Orin sm_87 (16 SM), CUDA 12.2.140 user-space runtime, CUDA 12.1 (12010) Tegra driver, aarch64, glibc 2.31
-build_image=nvidia/cuda:12.2.2-devel-ubuntu20.04 (native aarch64)
+repo_url=https://github.com/iamwavecut/ninfer-all.git
+commit=b6d5ef5d8b90d96560b504bfa5b7096215dcc231
+tag=2026-12-07.9
+commit_subject=Merge pull request #699 from iamwavecut/dev/small-blackwell-decode
+stage=s6-orin-sm87
+patch=patches/s6-orin-sm87.patch
+apply=git -C ninfer-all checkout b6d5ef5d8b90d96560b504bfa5b7096215dcc231 && git -C ninfer-all apply patches/s6-orin-sm87.patch
+target=NVIDIA Orin sm_87 (16 SM), CUDA 12.2.140 user-space runtime, CUDA 12.1 (12010) Tegra driver, aarch64, glibc 2.31
+build_image=nvidia/cuda:12.2.2-devel-ubuntu20.04 (native aarch64, g++-12, static libstdc++)
 
-# Reference repositories read during the audit (not patched)
-reference_v2=https://github.com/calvinvette/ninfer-jetson-orin@6670926ff007f382b2fe6fa5314e6e0db3ba5830
-reference_v2_brief_baseline=https://github.com/calvinvette/ninfer-jetson-orin@b07248f2528125aeda7550055580204541f1714c
-reference_upstream=https://github.com/Neroued/ninfer@8c115d92dbb1b11701acc0073e265142281f4227
+# Cumulative S1-S6 Orin sm_87 patch series included in patches/s6-orin-sm87.patch (on top of b6d5ef5d / 2026-12-07.9):
+#   S1: Rebase onto 2026-12-07.9 (#681/#687/#690/#691/#699) + #690 follow() early notification + Orin memory guards (span chunks, logit rows)
+#   S2: Deferred GDN recurrent fold fusion (B4), bit-exact QSA multi-column shared-scan scorer (D1), native Q6_K HC up kernel (A2), Q4_K static K=2048/4096 unroll (A5)
+#   S4: Flatten w=2->3 / w=4->5 sm_87 MoE decode occupancy/spill cliffs, SMEM hc_up_mix_q8 decode, fix --adaptive-mtp skipping d=2, wide lookup verify graph guard
+#   S5: Load-time 16B-aligned SoA repacking (Q8_0/Q6_K), sm_87 cp.async 2-stage pipelined GEMV (T=1..4), 4 intra-layer fusions (norm+q8, QSA+q8, HC up+q8, HC down+MoE prep)
+#   S6: Resident MTP+DFlash2 --spec hybrid online segment-adaptive switching (S6-1/S6-1b) + S6-1c single shared proposal/head binding when MTP and DFlash2 coexist
+
+# Previous release baseline (retained in patches/ for reference):
+#   v5-tier3_base=https://github.com/iamwavecut/ninfer-all@009f86c484dd9d476e5b521b500a85e8d0a31fb8

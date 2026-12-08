@@ -97,3 +97,32 @@
 3. **必须清理 `nvmap` 页池**：进程退出后 Tegra `nvmap` 会滞留 ~3.68 GiB（`941,282` 页），单独写 `shrink_page_pools` 无效，必须组合执行 `sync && echo 1 > /sys/module/nvmap/parameters/shrink_page_pools && echo 3 > /proc/sys/vm/drop_caches`。
 4. **必须显式设置 `--host-cache-mib 0`**：服务端默认分配 `8192 MiB` 固定页主机缓存，在 28.7 GiB 统一内存上极易直接触发 OOM。
 5. **256K + Vision + MTP 在 28.7 GiB 上完全可行**：实测 `M3`（256K `rk4v4` + `c1024` + Vision + MTP `d1`）复合压测全程最低内存余量仍有 **`1,130 MiB`**；`M1b`（256K `int8` + `c512` + Vision + MTP `d1` + `--full-draft-head`）最低余量 **`796 MiB`**（闲置 `856 MiB`）；无 MTP 的 `S11`（256K `int8` + `c1024` + Vision）最低余量 **`1,071 MiB`**。详细压测数据见 [`docs/BENCHMARKS.md`](BENCHMARKS.md)。
+
+---
+
+## 5. S1–S6 深度演进（`b6d5ef5d` + `patches/s6-orin-sm87.patch`）
+
+基于 [`iamwavecut/ninfer-all@b6d5ef5d8b90d96560b504bfa5b7096215dcc231`](https://github.com/iamwavecut/ninfer-all/commit/b6d5ef5d8b90d96560b504bfa5b7096215dcc231)（tag `2026-12-07.9`）的单一累积补丁 [`patches/s6-orin-sm87.patch`](../patches/s6-orin-sm87.patch)（共改动 70 个文件）汇总了 S1–S6 五个阶段的系统性优化：
+
+1. **S1（上游对齐与 Orin 内存护栏）**：
+   - 合入上游 `#681`（权重 read-ahead）、`#690`（drafted rounds 缩短 + 512 环）、`#687`/`#691`/`#699`；
+   - 保留 Orin MTP `NgramDraftPrefetch` 屏蔽（补丁 02）与纯主机侧 `hint_next()` + `#690 follow()` 早期通知（补丁 03）；
+   - 增加 `NINFER_DEVICE_SPAN_CHUNKS`（推荐 `4`）、`NINFER_MAX_LOGIT_ROWS`（推荐 `64`）及跳过单轮 verify CUDA graph 的统一内存护栏。
+2. **S2（算子与计算路径重构）**：
+   - `B4`：将 GDN recurrent fold 延迟融合进下一轮 verify record 内核；
+   - `D1`：逐位无损的多列共享扫描 QSA indexer 评分核；
+   - `A2`/`A5`：原生 `Q6_K` 超连接 `hc_up` 核与 `Q4_K` 稠密/proposal 头 `K=2048/4096` 静态展开。
+3. **S4（16-SM 宽验证断崖消除与 `--adaptive-mtp` 修复）**：
+   - 修复 `sm_87` MoE 解码在 `w=2→3`（`+10.07 → +4.75 ms`）与 `w=4→5`（`+12.44 → +6.23 ms`）的双台阶占用率/spill 断崖；
+   - `hc_up_mix_q8_kernel` 在 `< sm_90` 上改走 SMEM 解码权重，削减 64 regs/thread；
+   - 修复 `--adaptive-mtp` 跳过 `d=2` 的代价模型与滞回控制缺陷。
+4. **S5（16B SoA 重排、`sm_87` `cp.async` GEMV 与 4 组层内算子融合）**：
+   - `S5-1`：加载期原地 16B 对齐 SoA 重排 `Q8_0`/`Q6_K` 稠密投影；
+   - `S5-2`：Ampere `sm_87` `cp.async` 两级跨行流水线 GEMV（`Q5_K`/`Q8_0`/`Q6_K`，`T=1..4`，`NINFER_VEC_CP_ASYNC=1`）；
+   - `S5-3A/B/C/D`：融合 `rmsnorm + q8_1`、`sparse_attention merge + sigmoid_mul + q8_1`、`hc up_mix + q8_1` 与 `hc_down + MoE decode prep/zero`。
+5. **S6（`--spec hybrid` 常驻切换 & S6-1c 共享 `proposal/head` 修复）**：
+   - `S6-1` / `S6-1b`：MTP + DFlash2 常驻自适应切换控制器（`src/runtime/contract/hybrid_drafter.h`），支持零税率 tap 特征复用、延迟批处理 catch-up 与速度/熵退避分离；
+   - **S6-1c 修复**：当 `.ninfer` 同时启用 `mtp`、`dflash2` 与 `proposal/head`（`prop65k`）时，`src/models/qwen4_exp/model.cpp` 原先连续两次调用 `bind_proposal()` 导致 `proposal/head: duplicate model parameter declaration` 启动报错；修复为单次绑定 `proposal/head`（`{"mtp/final_hidden", "dflash2/final_hidden"}`）并共享同一组 `ProposalWeights`。
+6. **S6 构建校验与安全校准档**：
+   - `ninfer-multicall.s6`（`269,719,528 B`，SHA256 `91402edca9f4881d7044758f93d537f61bb8e2f0c377153a555f8b6abd2901f6`）：实测 `638/638 sm_87` cubin、`0 PTX`、静态链接 `libstdc++`、`RUNPATH=[$ORIGIN/../lib]`、`GLIBC <= 2.30`；
+   - [`profiles/device-profiles-s6.json`](../profiles/device-profiles-s6.json)：75 键 Orin `sm_87` 安全校准档（`route_catalog=ed67ff640d9311bb`），通过局部增量校准生成并跳过上游 `ninfer-calibrate` 在 `mxfp4` 路径的越界崩溃。
