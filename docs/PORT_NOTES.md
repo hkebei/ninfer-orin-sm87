@@ -126,3 +126,21 @@
 6. **S6 构建校验与安全校准档**：
    - `ninfer-multicall.s6`（`269,719,528 B`，SHA256 `91402edca9f4881d7044758f93d537f61bb8e2f0c377153a555f8b6abd2901f6`）：实测 `638/638 sm_87` cubin、`0 PTX`、静态链接 `libstdc++`、`RUNPATH=[$ORIGIN/../lib]`、`GLIBC <= 2.30`；
    - [`profiles/device-profiles-s6.json`](../profiles/device-profiles-s6.json)：75 键 Orin `sm_87` 安全校准档（`route_catalog=ed67ff640d9311bb`），通过局部增量校准生成并跳过上游 `ninfer-calibrate` 在 `mxfp4` 路径的越界崩溃。
+
+---
+
+## 6. S7 升级与根因修复（`218ea014` + `patches/s7-orin-sm87.patch`）
+
+基于上游 [`iamwavecut/ninfer-all@218ea01421bfbdd6152508b5960f59b7c6f8b939`](https://github.com/iamwavecut/ninfer-all/commit/218ea01421bfbdd6152508b5960f59b7c6f8b939)（tag `2026-12-13.2`）重新整合 S1–S6 全量 Orin `sm_87` 优化，生成单一累积补丁 [`patches/s7-orin-sm87.patch`](../patches/s7-orin-sm87.patch)（共改动 76 个文件），并修复 4 项合入/联调根因：
+
+1. **修复 `<=24` SM 设备上 `moe_decode_down_rows_kernel` 共享内存越界根因**：
+   - Orin（16 SM `<= 24`）会将 `moe_decode_max_chunk()` 压至 `2`，而 `moe_decode_down_rows_kernel<type, T, W>` 按模板参数 `T` 分配 `__shared__ totals[kDownWarps][kRows][T]` 且要求 `T >= tokens`；
+   - 当 `/v1/chat/completions` 的 `TurnClosure` 7-token 提示词后缀或投机验证 `3..8` tokens 进入 `decode_down` 时，`T=2 < tokens` 会导致共享内存越界；
+   - 修复（`src/ops/moe_experts/moe_experts_gguf.cu`、`src/ops/linear/gguf/ggml_bridge_vec.cuh`）：`up` 与 `shared_down` 继续沿用 `decode_chunk` 以保持高 SM 驻留，而 `moe_decode_down` 传入 `raw_decode_chunk(state.tokens)` 确保 `T >= state.tokens`，并在 `ggml_bridge_vec.cuh` 入口增加不变量校验。
+2. **修复编译与符号冲突**：
+   - `src/ops/moe_experts/moe_experts_gguf.cu`：补齐 `moe_experts_gguf_decode_alloc` 中 `sum_words(..., out.shared_q8 != nullptr)` 缺参；
+   - `src/models/qwen4_exp/executor.cpp`：移除与 `verification.h` 冲突的匿名 `kVectorTokens` 常量；
+   - `cmake/Dependencies.cmake` 与 [`scripts/build-s7-arm64-cuda122.sh`](../scripts/build-s7-arm64-cuda122.sh)：为缺少 `zstdConfig.cmake` 的 Ubuntu 20.04 构建环境增加 `PkgConfig::NINFER_ZSTD` 回退与 `libzstd-dev` 自动安装。
+3. **S7 构建校验与 88 键安全校准档**：
+   - `ninfer-multicall.s7`（`276,218,800 B`，SHA256 `6bae1cda0164ba256fbd5cb0348fd925cd1f80639445ca1e634be3a9c7ff8345`）：实测 **`639/639 sm_87`** cubin、**`0 PTX`**、静态 `libstdc++`、`RUNPATH=[$ORIGIN/../lib]`、`GLIBC <= 2.30`；全库 `14,056` 个设备函数中 **`LOCAL > 0` 为 `0`**（零局部内存寄存器溢出）；
+   - [`profiles/device-profiles-s7.json`](../profiles/device-profiles-s7.json)：扩展至 **88 键**（含 `gguf_shared_middle/q8_0/2048 = [[1, ''], [8, 'prepared']]` 启用 `#710` 优化，同时避开 `mxfp4` 校准越界）。

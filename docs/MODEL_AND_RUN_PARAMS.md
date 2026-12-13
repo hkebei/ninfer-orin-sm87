@@ -1,6 +1,6 @@
 # Orin 实机运行模型、下载链接与完整启动参数
 
-> 对应运行版本：[`v6-s6-hybrid`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v6-s6-hybrid)（基于 `iamwavecut/ninfer-all@b6d5ef5d` / `2026-12-07.9` + `patches/s6-orin-sm87.patch` + 75 键 `device-profiles-s6.json`，默认推荐 **GDN FP32 纯无损** 256K `rk4v4` + GPU Vision + `--spec hybrid --draft-tokens 4 --adaptive-mtp` + `--lookup-ngram 8/3` + 磁盘 PLE；向下兼容历史 [`v5-tier3`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v5-tier3)）  
+> 对应运行版本：[`v7-s7`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v7-s7)（基于 `iamwavecut/ninfer-all@218ea014` / `2026-12-13.2` + `patches/s7-orin-sm87.patch` + 88 键 `device-profiles-s7.json`，默认生产采用 **S7-C 纯 MTP** 256K `rk4v4` + GDN FP32 纯无损 + GPU Vision + `--spec mtp --adaptive-mtp --draft-tokens 3` + `--lookup-ngram 8/3` + 磁盘 PLE；另提供 **S7-A** `--spec hybrid -d 4` 极速备选；向下兼容历史 [`v6-s6-hybrid`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v6-s6-hybrid) 与 [`v5-tier3`](https://github.com/hkebei/ninfer-orin-sm87/releases/tag/v5-tier3)）  
 > 目标硬件：NVIDIA Orin（32 GB 统一内存 / 约 28.7 GiB 可用，0 swap，`sm_87`，16 SM @ 1275 MHz，CUDA 12.1 驱动）
 
 ---
@@ -71,41 +71,43 @@ echo 3 > /proc/sys/vm/drop_caches
 | 变量 | 值 | 作用 |
 |---|---|---|
 | `CUDA_MODULE_LOADING` | `LAZY` | **极关键**：避免 CUDA 12.1 驱动默认 `EAGER` 模式启动解压 fatbin 吃掉数 GiB `RssAnon`，立省 `+6.51 GiB` 内存 |
-| `NINFER_DEVICE_SPAN_CHUNKS` | `4` | S1/S6 统一内存护栏：限制设备 span 分块预留，控制 256K + Hybrid 内存峰值 |
-| `NINFER_MAX_LOGIT_ROWS` | `64` | S1/S6 统一内存护栏：限制最大 logit 行工作区（配合 `c1024` 兼顾高吞吐与 `~2.35 GiB` 余量） |
-| `NINFER_DEVICE_PROFILES` | `/var/lib/llm/ninfer-v3/device-profiles-s6.json` | 指向 S6 75 键 Orin 安全校准档（`route_catalog=ed67ff640d9311bb`），跳过校准并绕过上游 `mxfp4` 越界崩溃 |
+| `NINFER_DEVICE_SPAN_CHUNKS` | `4` | S1/S7 统一内存护栏：限制设备 span 分块预留，控制 256K 上下文内存峰值 |
+| `NINFER_MAX_LOGIT_ROWS` | `64` | S1/S7 统一内存护栏：限制最大 logit 行工作区（配合 `c1024` 兼顾高吞吐与余量） |
+| `NINFER_DEVICE_PROFILES` | `/var/lib/llm/ninfer-v3/device-profiles-s7.json` | 指向 S7 88 键 Orin 安全校准档（启用 `#710 gguf_shared_middle`，跳过校准并绕过上游 `mxfp4` 越界崩溃） |
 
-### 3.3 实机运行命令行（S6 Hybrid 纯无损生产推荐档）
+### 3.3 实机运行命令行（S7-C 纯 MTP 纯无损生产默认档）
 
 ```bash
 CUDA_MODULE_LOADING=LAZY \
 NINFER_DEVICE_SPAN_CHUNKS=4 \
 NINFER_MAX_LOGIT_ROWS=64 \
-NINFER_DEVICE_PROFILES=/var/lib/llm/ninfer-v3/device-profiles-s6.json \
+NINFER_DEVICE_PROFILES=/var/lib/llm/ninfer-v3/device-profiles-s7.json \
 /var/lib/llm/ninfer-v3/bin/ninfer-serve \
-  /path/to/models/qwen4-ninfer/Qwen4-35B-A3B-UD-IQ4_XS-dflash2-ninfer-v3-prop65k.ninfer \
+  /path/to/models/qwen4-ninfer/Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer \
   --ngram-table /path/to/models/qwen4-ninfer/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer \
   --host 0.0.0.0 --port 8080 \
   --model-id qwen4-35b-a3b \
   --max-concurrency 1 --expert-residency device \
   --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 --kv-resident all \
   --prefill-chunk 1024 --prefill-cublas --fast-prefill-kernel \
-  --spec hybrid --draft-tokens 4 --adaptive-mtp \
+  --spec mtp --adaptive-mtp --draft-tokens 3 \
   --lookup-ngram 8 --lookup-draft-tokens 3 \
   --vision --cors \
   --host-cache-mib 0 \
   --ngram-residency disk --ngram-io buffered \
-  --response-store-max-mib 16 --media-cache-mib 64 \
+  --response-store-max-mib 16 --media-cache-mib 128 --vision-max-merged 4096 \
   --request-log-jsonl /var/lib/llm/ninfer-v3/logs/ninfer_requests.jsonl \
   --request-log-max-mib 16 --request-log-keep 2 \
   --log-stats-interval-ms 5000
 ```
 
+> 若模型含 DFlash2 + `proposal/head` 并追求极致吞吐，可将 `--spec mtp --adaptive-mtp --draft-tokens 3` 切换为 **S7-A** `--spec hybrid --draft-tokens 4 --adaptive-mtp`（5 题合计 `79.45 tok/s`，`min_MemAvail = 2,222 MiB`）。生产请勿开启 `--use-alt-prefix-caching` 或 `NINFER_HYBRID_TRACE`。
+
 ### 3.4 逐项参数说明
 
 | 参数 | 取值 | 说明与实测依据 |
 |---|---|---|
-| 主位置参数 | `*.ninfer` | 主模型权重路径（开启 `--spec hybrid` 时需含 `text`、`mtp`、`dflash2` 与 `proposal/head`；若仅含 `mtp` 请改用 `--spec mtp --draft-tokens 3 --adaptive-mtp`） |
+| 主位置参数 | `*.ninfer` | 主模型权重路径（S7-C 仅需 `text`、`vision`、`mtp` 与 `proposal/head`；若开启 S7-A `--spec hybrid` 还需含 `dflash2`） |
 | `--ngram-table` | `Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer` | 独立 PLE/Engram n-gram 表路径 |
 | `--host` / `--port` | `0.0.0.0` / `8080` | OpenAI 兼容 HTTP API 监听地址与端口 |
 | `--model-id` | `qwen4-35b-a3b` | `/v1/models` 返回及请求匹配的模型标识 |
@@ -116,12 +118,12 @@ NINFER_DEVICE_PROFILES=/var/lib/llm/ninfer-v3/device-profiles-s6.json \
 | `--kv-resident` | `all` | 全层 KV 常驻设备 |
 | `--prefill-chunk` | `1024` | 预填充块大小（配合以下两项把 10.5K/16.9K 预填充拉至最高 `933 tok/s`） |
 | `--prefill-cublas` / `--fast-prefill-kernel` | 开启 | 使用 Tegra CUDA 12.2 cuBLAS 与快速预填充核 |
-| `--spec` / `--draft-tokens` / `--adaptive-mtp` | `hybrid` / `4` / 开启 | S6 核心：MTP + DFlash2 常驻自适应切换（代码 `74.78`、数学 `86.01`、中文自动回落 MTP 零回退，综合 `75.48–75.70 tok/s`，最低内存余量 `2,309–2,322 MiB`） |
-| `--lookup-ngram` / `--lookup-draft-tokens` | `8` / `3` | 开启上下文匹配草稿（长文摘录提速，改代码/复述飙至 `104.56 tok/s`） |
+| `--spec` / `--draft-tokens` / `--adaptive-mtp` | `mtp` / `3` / 开启 | **S7-C 生产默认**：纯 MTP 自适应窗口（5 题综合 **`78.19 tok/s`**，最低内存余量 **`3,188 MiB`**；备选 S7-A `hybrid -d 4` 可达 **`79.45 tok/s`**、最低余量 `2,222 MiB`） |
+| `--lookup-ngram` / `--lookup-draft-tokens` | `8` / `3` | 开启上下文匹配草稿（长文摘录提速，改代码/复述飙至 `112.59–112.95 tok/s`；不建议默认拉大至 `15/31`，以免拉低 `code`/`math`） |
 | `--vision` / `--cors` | 开启 | 启用 GPU 视觉塔（`mmproj-BF16`）与跨域 HTTP 响应头 |
 | `--host-cache-mib` | `0` | **必设**：关闭默认 `8192 MiB` 固定页主机前缀缓存，防直接 OOM |
 | `--ngram-residency` / `--ngram-io` | `disk` / `buffered` | 10.73 GiB n-gram 表留盘并走 Linux page cache（比 `direct` 少 `44%` 停顿） |
-| `--response-store-max-mib` / `--media-cache-mib` | `16` / `64` | 限制服务端响应存储与多媒体缓存上限，防止长时间运行涨内存 |
+| `--response-store-max-mib` / `--media-cache-mib` / `--vision-max-merged` | `16` / `128` / `4096` | 限制服务端响应存储、多媒体缓存与单次视觉合并 token 上限，防止长时间运行涨内存 |
 | `--request-log-jsonl` / `-max-mib` / `-keep` / `--log-stats-interval-ms` | 日志轮转 `16 MiB × 2`，统计间隔 `5000 ms` | 可选观测日志参数，便于统计首字延迟、吞吐、接受率与停顿耗时 |
 
 ---
